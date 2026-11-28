@@ -611,7 +611,7 @@ static void flexScale (Graphics& g, Point<float> c, float radius, const std::vec
 static void flexBody (Graphics& g, Rectangle<float> k, float angle, Colour body, Colour pointer, bool skirt)
 {
     const float d = k.getWidth();
-    if (body.getSaturation() < 0.3f) {                 // dark / grey knobs: flat, no exaggerated light and shadow
+    if (true) {                                          // every knob flat, as Flexiverb's compressor knobs
         g.setColour (Colours::black.withAlpha (0.25f)); g.fillEllipse (k.translated (0.6f, 1.0f));
         if (skirt) {
             g.setColour (body.brighter (0.12f)); g.fillEllipse (k);
