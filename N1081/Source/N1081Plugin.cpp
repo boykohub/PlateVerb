@@ -547,7 +547,7 @@ static Path shapeIcon (int icon, bool alt, Rectangle<float> r)
 // Compressor / gate knobs drawn as Flexiverb's channel strip compressor knobs (printed numbers around a knob
 // with a gripped skirt; nested pairs with the inner knob's numbers in a red ring), in the 1081's colours.
 struct FlexMark { float prop; String text; };          // position 0 ... 1 along the travel; empty text = a tick
-struct FlexInfo { std::vector<FlexMark> outer, inner; String name; bool dual = false; };
+struct FlexInfo { std::vector<FlexMark> outer, inner; String name; bool dual = false; float forceD = 0; Slider* innerKnob = nullptr; };   // forceD: one size for a group of knobs
 static std::map<const Slider*, FlexInfo>& flexInfo() { static std::map<const Slider*, FlexInfo> m; return m; }
 static constexpr float kFlexSweep = MathConstants<float>::pi * 0.75f;              // 270 degrees, centred
 static float flexAngle (float prop) { return -kFlexSweep + 2.0f * kFlexSweep * jlimit (0.0f, 1.0f, prop); }
@@ -561,21 +561,21 @@ static Font flexFont (float h, bool bold)
 static float flexLabelH() { return kFlexNamePt + 5.0f; }
 struct FlexGeom { Point<float> c; float d = 40, np = 10, rad = 30, rOuter = 20, rInner = 12, gn = 7, rNum = 20; };
 // single knob: as big as the cell allows, numbers close around it and growing with the knob (Flexiverb ScaleKnob, strip)
-static FlexGeom flexSingle (Rectangle<float> r, int longest)
+static FlexGeom flexSingle (Rectangle<float> r, int longest, float forceD = 0)
 {
     FlexGeom q; r = r.withTrimmedBottom (flexLabelH());
     const float side = longest > 3 ? 4.6f : 3.6f, base = kFlexNumPt;
     auto fit = [&r, side] (float n) { return jmin (60.0f, jmin (r.getWidth() - 8.0f - n * side, (r.getHeight() - 5.0f - n * 1.94f) / 0.855f)); };
     float np = base, d0 = fit (np);
     for (int it = 0; it < 4; ++it) { np = base * jlimit (0.7f, 1.6f, d0 / 56.0f); d0 = fit (np); }
-    q.d = jmax (16.0f, d0); q.np = base * jlimit (0.7f, 1.6f, q.d / 56.0f);
+    q.d = forceD > 0 ? forceD : jmax (16.0f, d0); q.np = base * jlimit (0.7f, 1.6f, q.d / 56.0f);
     q.rad = q.d * 0.5f + 4.0f + q.np * 0.95f;
     const float top = q.rad + q.np * 0.5f, bot = jmax (q.d * 0.5f, q.rad * 0.71f + q.np * 0.5f);
     q.c = { r.getCentreX(), r.getY() + jmax (0.0f, (r.getHeight() - top - bot) * 0.5f) + top };
     return q;
 }
 // nested pair (Flexiverb DualKnob): outer numbers, then the inner knob's red ring of numbers right around the outer knob
-static FlexGeom flexDual (Rectangle<float> r)
+static FlexGeom flexDual (Rectangle<float> r, float forceD = 0)
 {
     FlexGeom q; r = r.withTrimmedBottom (flexLabelH());
     const float base = kFlexNumPt;
@@ -586,7 +586,7 @@ static FlexGeom flexDual (Rectangle<float> r)
     };
     float np = base, ro = jmin (52.0f, fit (np));
     for (int it = 0; it < 4; ++it) { np = base * jlimit (0.7f, 1.6f, ro * 2.0f / 56.0f); ro = jmin (52.0f, fit (np)); }
-    q.rOuter = jmax (10.0f, ro); q.np = base * jlimit (0.7f, 1.6f, q.rOuter * 2.0f / 56.0f);
+    q.rOuter = forceD > 0 ? forceD * 0.5f : jmax (10.0f, ro); q.np = base * jlimit (0.7f, 1.6f, q.rOuter * 2.0f / 56.0f);
     q.gn = q.np * 0.7f; q.rNum = 5.0f + q.gn * 1.2f + q.np * 0.95f; q.rInner = q.rOuter * 0.62f;
     const float top = q.rOuter + q.rNum + q.np * 0.5f, bot = jmax (q.rOuter, (q.rOuter + q.rNum) * 0.71f + q.np * 0.5f);
     q.c = { r.getCentreX(), r.getY() + jmax (0.0f, (r.getHeight() - top - bot) * 0.5f) + top };
@@ -696,7 +696,7 @@ public:
         const auto body = s.findColour (Slider::rotarySliderFillColourId);
         const Colour nums = col::legend.withAlpha (0.85f), red (0xffff6a4a);
         if (fi.dual) {
-            const auto q = flexDual (r);
+            const auto q = flexDual (r, fi.forceD);
             g.setColour (red.withAlpha (0.6f));
             for (auto& m : fi.inner) { const float a = flexAngle (m.prop); g.drawLine (Line<float> (q.c.getPointOnCircumference (q.rOuter + 1.5f, a), q.c.getPointOnCircumference (q.rOuter + 4.5f, a)), 1.0f); }
             flexScale (g, q.c, q.rOuter + 5.0f + q.gn * 0.6f, fi.inner, red, q.gn);
@@ -704,7 +704,7 @@ public:
             flexBody (g, Rectangle<float> (q.rOuter * 2, q.rOuter * 2).withCentre (q.c), flexAngle (pos), body, col::legend, true);
         } else {
             int longest = 0; for (auto& m : fi.outer) longest = jmax (longest, m.text.length());
-            const auto q = flexSingle (r, longest);
+            const auto q = flexSingle (r, longest, fi.forceD);
             flexScale (g, q.c, q.rad, fi.outer, nums, q.np);
             flexBody (g, Rectangle<float> (q.d, q.d).withCentre (q.c), flexAngle (pos), body, col::legend, true);
         }
@@ -939,7 +939,7 @@ protected:
     void flexPair (FineKnob& o, CentreKnob& i, const String& name, const Marks& mo, const Marks& mi)
     {
         flexKnob (o, name, mo);
-        auto& fi = flexInfo()[&o]; fi.inner = toMarks (i, mi); fi.dual = true;
+        auto& fi = flexInfo()[&o]; fi.inner = toMarks (i, mi); fi.dual = true; fi.innerKnob = &i;
         o.getProperties().set ("ring", false);
         i.getProperties().set ("flexInner", true);
         i.setRotaryParameters (MathConstants<float>::pi * 1.25f, MathConstants<float>::pi * 2.75f, true);
@@ -947,12 +947,26 @@ protected:
         i.onValueChange = [&o, &i] { o.updateText(); o.repaint(); i.repaint(); };
     }
     void flexPlace (Slider& s, Rectangle<int> cell) { s.setBounds (cell); }
-    void flexPlace (FineKnob& o, CentreKnob& i, Rectangle<int> cell)
+    void flexPlace (FineKnob& o, CentreKnob&, Rectangle<int> cell) { o.setBounds (cell); }
+    static int longestMark (const FlexInfo& fi) { int n = 0; for (auto& m : fi.outer) n = jmax (n, m.text.length()); return n; }
+    // one size for all the given knobs: the largest every one of them can have in its cell (nested pairs: the outer knob)
+    void flexEqualise (std::initializer_list<Slider*> knobs)
     {
-        o.setBounds (cell);
-        const auto q = flexDual (o.getLocalBounds().toFloat());
-        const int d = (int) std::round (q.rInner * 2.0f) + 2;
-        i.setBounds (Rectangle<int> (d, d).withCentre ((q.c + cell.getPosition().toFloat()).toInt()));
+        float D = 1e9f;
+        for (auto* k : knobs) {
+            auto& fi = flexInfo()[k]; fi.forceD = 0;
+            const auto r = k->getLocalBounds().toFloat();
+            D = jmin (D, fi.dual ? flexDual (r).rOuter * 2.0f : flexSingle (r, longestMark (fi)).d);
+        }
+        for (auto* k : knobs) {
+            auto& fi = flexInfo()[k]; fi.forceD = D;
+            if (fi.dual && fi.innerKnob != nullptr) {
+                const auto q = flexDual (k->getLocalBounds().toFloat(), D);
+                const int d = (int) std::round (q.rInner * 2.0f) + 2;
+                fi.innerKnob->setBounds (Rectangle<int> (d, d).withCentre ((q.c + k->getPosition().toFloat()).toInt()));
+            }
+            k->repaint();
+        }
     }
     void paintPanel (Graphics& g, Colour top, Colour bottom, const String& title, bool centredTitles = false)
     {
@@ -1244,6 +1258,40 @@ public:
         concentric (cHpf, cLpf, ids::hpf, ids::lpf, col::capGrey, col::capGrey.darker (0.25f), true, true);
         for (int b = 0; b < 4; ++b) concentric (cFreq[b], cGain[b], ids::freq[b], ids::gain[b], caps[b], col::capBlack.brighter (0.25f), true, false, {}, db);
 
+        // every knob as Flexiverb's channel strip compressor knobs: printed numbers around it, its name underneath
+        auto every = [] (double lo, double hi, double lab, double tick, bool plus) {
+            Marks m;
+            for (double v = lo; v <= hi + 1e-6; v += tick) {
+                const double k = std::fmod (v - lo, lab);
+                const bool l = std::abs (k) < 1e-6 || std::abs (k - lab) < 1e-6;
+                m.push_back ({ v, l ? (plus && v > 0 ? "+" : "") + String ((int) std::round (v)) : String() });
+            }
+            return m; };
+        auto shortHz = [] (double f) {                  // 8k2 instead of 8.2k: narrower numbers, bigger knobs
+            if (f < 1000) return String ((int) f);
+            const int k = (int) (f / 1000.0), d = (int) std::round (std::fmod (f, 1000.0) / 100.0);
+            return String (k) + "k" + (d > 0 ? String (d) : String());
+        };
+        auto table = [shortHz] (const double* t, int n, int labelEvery, bool off) {
+            Marks m; if (off) m.push_back ({ 0.0, "OFF" });
+            for (int i = 0; i < n; ++i) m.push_back ({ (double) (i + (off ? 1 : 0)), i % labelEvery == 0 ? shortHz (t[i]) : String() });
+            return m; };
+        Marks lineM; for (int i = 0; i < n1081::kLineGainSteps; ++i) lineM.push_back ({ (double) i, i % 2 == 0 ? signedDb (n1081::lineGainDb (i)) : String() });
+        const auto gainM = every (-18, 18, 6, 3, true);
+        const double* tabs[4] = { n1081::kLfFreqs, n1081::kLmfFreqs, n1081::kHmfFreqs, n1081::kHfFreqs };
+        const int cnt[4] = { 5, 10, 10, 5 };
+        flexKnob (inGain, "TRIM", every (-18, 14, 6, 3, true));
+        flexKnob (line, "GAIN", lineM);
+        flexKnob (hpf, "HIGH PASS", table (n1081::kHpfFreqs, 5, 1, true));
+        flexKnob (lpf, "LOW PASS", table (n1081::kLpfFreqs, 5, 1, true));
+        flexPair (cHpf, cLpf, "HP / LP", table (n1081::kHpfFreqs, 5, 1, true), table (n1081::kLpfFreqs, 5, 2, true));
+        for (int b = 0; b < 4; ++b) {
+            const int le = cnt[b] == 10 ? 2 : 1;
+            flexKnob (freq[b], "FREQ", table (tabs[b], cnt[b], le, false));
+            flexKnob (gain[b], "GAIN", gainM);
+            flexPair (cFreq[b], cGain[b], "FREQ / GAIN", table (tabs[b], cnt[b], le, false), every (-18, 18, 9, 9, true));
+        }
+        flexKnob (out, "TRIM", every (-24, 12, 6, 3, true));
         arrows (26, 104);
         setSize (kW, kH);
     }
@@ -1270,35 +1318,34 @@ public:
         graph.setBounds (156, 14, kOutX - 156 - 8, 112 + lower);
         const int top = 138 + lower, h = getHeight() - top - 12;
         const int off = cmp ? jmax (0, (h - (kHc - top - 12)) / 2) : 0;     // compact knobs centred if the strip is taller
+        (void) off;
         const int btnY = cmp ? h - 32 : 228;                                  // all shape / phase / EQ buttons on one line
         int x = 14;
         auto section = [&] (const String& t, int w) { Rectangle<int> r (x, top, w, h); rows.push_back ({ t, r }); x += w + 6; return r; };
         auto btn = [&] (Button& b, const Rectangle<int>& r) { b.setBounds (r.getCentreX() - kBtnW / 2, r.getY() + btnY, kBtnW, kBtnH); };
+        // knob cells under each section title, above the button line; every knob the same size
+        const int k0 = top + 20, kAll = btnY - (cmp ? 4 : 6) - 20;
         auto r = section ("INPUT", 102);
-        if (cmp) { put (inGain, {}, r.getCentreX(), r.getY() + 18 + off, 40, r.getWidth() - 8); put (line, "GAIN", r.getCentreX(), r.getY() + 78 + off, 50, r.getWidth() - 8); }
-        else     { put (inGain, {}, r.getCentreX(), r.getY() + 22, 54, r.getWidth() - 8);       put (line, "GAIN", r.getCentreX(), r.getY() + 112, 70, r.getWidth() - 8); }
+        if (cmp) { inGain.setBounds (r.getX(), k0, r.getWidth(), kAll / 2); line.setBounds (r.getX(), k0 + kAll / 2, r.getWidth(), kAll / 2); }
+        else     { inGain.setBounds (r.getX(), k0, r.getWidth(), kAll / 2); line.setBounds (r.getX(), k0 + kAll / 2, r.getWidth(), kAll / 2); }
         btn (phase, r);
         r = section ("FILTERS", 96);
-        if (cmp) putConcentric (cHpf, cLpf, "HP / LP", r.getCentreX(), r.getY() + 24 + off, 80, r.getWidth() - 4);
-        else {
-            put (hpf, "HIGH PASS", r.getCentreX(), r.getY() + 26, 60, r.getWidth() - 8);
-            put (lpf, "LOW PASS", r.getCentreX(), r.getY() + 136, 60, r.getWidth() - 8);
-        }
+        if (cmp) cHpf.setBounds (r.getX(), k0, r.getWidth(), kAll);
+        else { hpf.setBounds (r.getX(), k0, r.getWidth(), kAll / 2); lpf.setBounds (r.getX(), k0 + kAll / 2, r.getWidth(), kAll / 2); }
         const char* titles[4] = { "LF", "LOW MID", "HIGH MID", "HF" };
         for (int b = 0; b < 4; ++b) {
             r = section (titles[b], 114);
-            if (cmp) putConcentric (cFreq[b], cGain[b], {}, r.getCentreX(), r.getY() + 20 + off, 96, r.getWidth() - 4);
-            else {
-                put (freq[b], {}, r.getCentreX(), r.getY() + 20, 80, r.getWidth() - 8);
-                put (gain[b], {}, r.getCentreX(), r.getY() + 122, 80, r.getWidth() - 8);
-            }
+            if (cmp) cFreq[b].setBounds (r.getX(), k0, r.getWidth(), kAll);
+            else { freq[b].setBounds (r.getX(), k0, r.getWidth(), kAll / 2); gain[b].setBounds (r.getX(), k0 + kAll / 2, r.getWidth(), kAll / 2); }
             btn (alt[b], r);
             qk[b].setTextBoxStyle (Slider::TextBoxRight, true, 52, 18);
             qk[b].setBounds (r.getCentreX() - 42, r.getY() + btnY - 1, 84, 28);
             alt[b].setVisible (! proc.qOpen[b]); qk[b].setVisible (proc.qOpen[b]);
         }
         r = Rectangle<int> (kOutX, top, kOutW, h); rows.push_back ({ "OUTPUT", r });
-        put (out, "TRIM", r.getCentreX(), r.getY() + (cmp ? 22 + off : 26), 64, r.getWidth() - 8);
+        out.setBounds (r.getX(), k0, r.getWidth(), kAll / 2);
+        if (cmp) { flexEqualise ({ &inGain, &line, &out }); flexEqualise ({ &cHpf, &cFreq[0], &cFreq[1], &cFreq[2], &cFreq[3] }); }
+        else flexEqualise ({ &inGain, &line, &hpf, &lpf, &freq[0], &freq[1], &freq[2], &freq[3], &gain[0], &gain[1], &gain[2], &gain[3], &out });
         btn (eqIn, r);
         eqIn.setButtonText (cmp ? "EQ IN" : "EQ");
         if (! cmp) captions.push_back ({ "EQ IN", { r.getX(), r.getY() + btnY - 16, r.getWidth(), 12 } });
@@ -1346,7 +1393,7 @@ public:
 class DynPanel : public ModulePanel, private Timer
 {
 public:
-    static constexpr int kW = 624;                       // wide enough for knobs with their numbers printed around them
+    static constexpr int kW = 444;
     std::function<void()> onGateOrder;                   // flip gate before / after the compressor
     std::function<bool()> gateFirst;
     // drag the panel by its top strip to the other side of the EQ
@@ -1369,6 +1416,7 @@ public:
         onOff (compIn, ids::cIn);
         titleX = 14 + kSmallW + 8;
         addAndMakeVisible (vu);
+        vu.setInterceptsMouseClicks (false, false);         // the header (VU included) drags the panel
         const char* vn[3] = { "IN", "OUT", "GR" };
         const char* vt[3] = { "VU: compressor input level", "VU: compressor output level", "VU: gain reduction" };
         for (int i = 0; i < 3; ++i) {
@@ -1480,9 +1528,6 @@ public:
     {
         const char* names[3] = { "2254", "VCA", "88R" };
         paintPanel (g, col::comp.brighter (0.05f), col::compDark, names[model()]);
-        // grip: the top strip moves the panel
-        g.setColour (col::legend.withAlpha (0.35f));
-        for (int i = 0; i < 3; ++i) for (int j = 0; j < 2; ++j) g.fillEllipse (Rectangle<float> (2.6f, 2.6f).withCentre ({ kW * 0.5f - 6.0f + i * 6.0f, 22.0f + j * 6.0f }));
         g.setColour (col::legend); g.setFont (uiFont (14.f, true));
         g.drawText ("GATE", gateTitle, Justification::left);
         const float a = proc.gateAtten.load();
@@ -1509,54 +1554,49 @@ public:
         rows.clear(); captions.clear();
         const int m = model();
         const int h = getHeight();
+        // header: ON, title and type on the left; the VU in the middle with IN / OUT / GR; presets on the right
         compIn.setBounds (14, 13, kSmallW, kBtnH);
-        presets.setBounds (kW - 14 - 84, 13, 84, kBtnH);
-        // VU in the middle of the header, IN / OUT / GR beside it
-        const int vh = jlimit (50, 92, h - 354), vw = (int) std::round (vh * 2.6f);
-        const int vx = (kW - vw) / 2, vy = 44;
+        type.setBounds (14, 44, 66, 24);
+        const int vh = 64, vw = 160, vx = (kW - vw) / 2 - 8, vy = 8;
         vu.setBounds (vx, vy, vw, vh);
-        const int kh = jmin (22, (vh - 4) / 3);
-        for (int i = 0; i < 3; ++i) vuKey[i].setBounds (vx + vw + 10, vy + i * (vh - kh) / 2, kSmallW, kh);
+        for (int i = 0; i < 3; ++i) vuKey[i].setBounds (vx + vw + 6, vy + i * 21, kSmallW, 21);
+        presets.setBounds (kW - 14 - 80, 13, 80, kBtnH);
 
-        const int y0 = vy + vh + 6, ra = y0 + 6, top = ra + 24 + 4;
-        const int kr = jmax (60, ((h - 10) - top - 6 - 30 - 6) / 2);          // one knob row (compressor) and the gate's row: same height
-        // cells: a nested pair gets 1.3x the room of a single knob
-        struct Cell { Slider* o; CentreKnob* i; };
-        std::vector<Cell> cells;
-        if (m == 0)      cells = { { &mixK, nullptr }, { &scK, nullptr }, { &kThr, &kRatio }, { &kRec, &kGain }, { &kLim, &kLimRec }, { &drvK, nullptr } };
-        else if (m == 1) cells = { { &mixK, nullptr }, { &scK, nullptr }, { &vThr, &vRatio }, { &vAtk, &vRel }, { &vMk, nullptr }, { &drvK, nullptr } };
-        else             cells = { { &mixK, nullptr }, { &scK, nullptr }, { &rThr, &rRatio }, { &rAtk, &rRel }, { &rGain, nullptr }, { &drvK, nullptr } };
-        float units = 0; for (auto& c : cells) units += c.i ? 1.3f : 1.0f;
-        const float unit = (kW - 24) / units;
-        float x = 12; int cx[6] {};
-        for (size_t k = 0; k < cells.size(); ++k) {
-            const float w = cells[k].i ? unit * 1.3f : unit;
-            const Rectangle<int> cell ((int) std::round (x), top, (int) std::round (w), kr);
-            cx[k] = cell.getCentreX();
-            if (cells[k].i) flexPlace (*static_cast<FineKnob*> (cells[k].o), *cells[k].i, cell); else flexPlace (*cells[k].o, cell);
-            x += w;
-        }
-        // type selector, and the type's switches above the knobs they belong to
-        type.setBounds (cx[0] - 30, ra, 60, 24);
-        auto sw = [&] (Button& b, int centre, int w) { b.setBounds (centre - w / 2, ra, w, 24); };
-        if (m == 0)      { sw (kComp, cx[2], 56); sw (kFast, cx[3], 56); sw (kLimit, cx[4], 56); }
-        else if (m == 1) { sw (vTone, cx[2], 66); }
-        else             { sw (rPad, cx[2], 56); sw (rFast, cx[3] - 18, 36); sw (rAuto, cx[3] + 18, 36); }
-        const int cBottom = top + kr + 4;
-        rows.push_back ({ {}, { 10, y0, kW - 20, cBottom - y0 } });
+        // three equal columns; every knob the same size
+        const int colW = (kW - 24) / 3, x0 = 12;
+        auto cell = [&] (int col, int y, int hh) { return Rectangle<int> (x0 + col * colW, y, colW, hh); };
+        const int sy = vy + vh + 6;                                   // the type's switches, above the knobs they belong to
+        const int top = sy + 24, gHead = 26;
+        const int R = jmax (50, ((h - 10) - top - 2 - 8 - gHead) / 3);  // two compressor rows and the gate row: same height
+        Slider* row1[3]; CentreKnob* in1[3] {};
+        Slider* row2[3] = { &mixK, &scK, &drvK };
+        if (m == 0)      { row1[0] = &kThr; in1[0] = &kRatio; row1[1] = &kRec; in1[1] = &kGain; row1[2] = &kLim; in1[2] = &kLimRec; }
+        else if (m == 1) { row1[0] = &vThr; in1[0] = &vRatio; row1[1] = &vAtk; in1[1] = &vRel; row1[2] = &vMk; }
+        else             { row1[0] = &rThr; in1[0] = &rRatio; row1[1] = &rAtk; in1[1] = &rRel; row1[2] = &rGain; }
+        for (int c = 0; c < 3; ++c) { row1[c]->setBounds (cell (c, top, R)); row2[c]->setBounds (cell (c, top + R, R)); }
+        auto sw = [&] (Button& b, int c, int w, int dx = 0) { b.setBounds (cell (c, sy, 24).getCentreX() - w / 2 + dx, sy, w, 22); };
+        if (m == 0)      { sw (kComp, 0, 56); sw (kFast, 1, 56); sw (kLimit, 2, 56); }
+        else if (m == 1) { sw (vTone, 0, 66); }
+        else             { sw (rPad, 0, 56); sw (rFast, 1, 36, -20); sw (rAuto, 1, 36, 20); }
+        const int cBottom = top + 2 * R + 2;
+        rows.push_back ({ {}, { 10, sy - 2, kW - 20, cBottom - sy + 2 } });
 
         const int gy = cBottom + 6;
         Rectangle<int> gbox (10, gy, kW - 20, jmax (0, h - 10 - gy)); rows.push_back ({ {}, gbox });
-        gIn.setBounds (16, gy + 4, kSmallW, 22);
-        gateTitle = { 16 + kSmallW + 6, gy + 4, 44, 22 };
-        gOrder.setBounds (kW - 16 - 44, gy + 4, 44, 22);
-        gateBar = { gateTitle.getRight() + 2, gy + 8, gOrder.getX() - 6 - gateTitle.getRight() - 2, 14 };
-        const int gt = gy + 30, gk = jmax (40, gbox.getBottom() - 2 - gt);
-        const int dw = (kW - 24) * 27 / 100, bx = 12 + 2 * dw, bw = (kW - 12 - bx) / 2;   // the gate has room: bigger pairs
-        flexPlace (gThr, gRange, { 12, gt, dw, gk });
-        flexPlace (gRel, gHyst, { 12 + dw, gt, dw, gk });
-        gPad.setBounds (bx + bw / 2 - 28, gt + gk / 2 - 24, 56, 24);
-        gFast.setBounds (bx + bw + bw / 2 - 28, gt + gk / 2 - 24, 56, 24);
+        gIn.setBounds (16, gy + 3, kSmallW, 22);
+        gateTitle = { 16 + kSmallW + 6, gy + 3, 44, 22 };
+        gOrder.setBounds (kW - 16 - 44, gy + 3, 44, 22);
+        gateBar = { gateTitle.getRight() + 2, gy + 7, gOrder.getX() - 6 - gateTitle.getRight() - 2, 14 };
+        const int gt = gy + gHead;
+        gThr.setBounds (cell (0, gt, R)); gRel.setBounds (cell (1, gt, R));
+        const auto c2 = cell (2, gt, R);
+        gPad.setBounds (c2.getCentreX() - 28, c2.getCentreY() - 28, 56, 24);
+        gFast.setBounds (c2.getCentreX() - 28, c2.getCentreY() + 4, 56, 24);
+
+        if (m == 0)      flexEqualise ({ &kThr, &kRec, &kLim, &mixK, &scK, &drvK, &gThr, &gRel });
+        else if (m == 1) flexEqualise ({ &vThr, &vAtk, &vMk, &mixK, &scK, &drvK, &gThr, &gRel });
+        else             flexEqualise ({ &rThr, &rAtk, &rGain, &mixK, &scK, &drvK, &gThr, &gRel });
+        (void) in1;
     }
 
     // the top strip (above the VU, not on a control) drags the panel
@@ -1566,7 +1606,7 @@ public:
     void mouseUp (const MouseEvent& e) override { if (dragging && onDragEnd) onDragEnd (e); dragging = false; }
 
 private:
-    bool onStrip (const MouseEvent& e) const { return e.y < 42; }
+    bool onStrip (const MouseEvent& e) const { return e.y < 74; }
     void timerCallback() override
     {
         vu.tick();
