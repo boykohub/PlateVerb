@@ -29,7 +29,6 @@ namespace ids {
     static const char* rThr = "r_thr"; static const char* rPad = "r_pad"; static const char* rRatio = "r_ratio"; static const char* rFast = "r_fast";
     static const char* rAtk = "r_atk"; static const char* rRel = "r_rel"; static const char* rAuto = "r_auto"; static const char* rGain = "r_gain";
     static const char* os = "os"; static const char* osFilt = "osfilt";
-    static const char* analog = "analog";
 }
 
 // module order: left to right on screen = signal order
@@ -75,8 +74,6 @@ static AudioProcessorValueTreeState::ParameterLayout makeLayout()
     bln (ids::eqIn, "EQ In", true);
     bln (ids::phase, "Phase", false);
     flt (ids::out, "1081 Output", NormalisableRange<float> (-24.f, 12.f, 0.f), 0.f, "dB", 1);
-    l.add (std::make_unique<AudioParameterFloat> (ParameterID { ids::analog, 1 }, "1081 Analog", NormalisableRange<float> (-50.f, 50.f, 0.f), 0.f,
-               AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return signedDb (v, 0); })));
     choice (ids::order, "Module Order", { "EQ > Comp > Gate", "EQ > Gate > Comp", "Comp > EQ > Gate",
                                           "Comp > Gate > EQ", "Gate > EQ > Comp", "Gate > Comp > EQ" }, 1);
 
@@ -153,7 +150,7 @@ public:
         qThr = p (ids::pThr); qRatio = p (ids::pRatio); qAtk = p (ids::pAtk); qRel = p (ids::pRel); qMk = p (ids::pMk); qTone = p (ids::pTone);
         gIn = p (ids::gIn); gThr = p (ids::gThr); gRange = p (ids::gRange); gRel = p (ids::gRel); gFast = p (ids::gFast); gHyst = p (ids::gHyst); gPad = p (ids::gPad);
         rThr = p (ids::rThr); rPad = p (ids::rPad); rRatio = p (ids::rRatio); rFast = p (ids::rFast); rAtk = p (ids::rAtk); rRel = p (ids::rRel); rAuto = p (ids::rAuto); rGain = p (ids::rGain);
-        pOs = p (ids::os); pOsFilt = p (ids::osFilt); pAnalog = p (ids::analog);
+        pOs = p (ids::os); pOsFilt = p (ids::osFilt);
     }
 
     const String getName() const override { return "1081+"; }
@@ -205,7 +202,6 @@ public:
         outSm.reset (sr, 0.03);  outSm.setCurrentAndTargetValue ((float) Decibels::decibelsToGain (pOut->load()));
         inSm.reset (sr, 0.03);   inSm.setCurrentAndTargetValue ((float) Decibels::decibelsToGain (pIn->load()));
         drvSm.reset (sr, 0.03);  drvSm.setCurrentAndTargetValue ((float) Decibels::decibelsToGain (cDrive->load()));
-        anSm.reset (sr, 0.05);   anSm.setCurrentAndTargetValue (pAnalog->load());
     }
     void releaseResources() override {}
 
@@ -331,9 +327,6 @@ private:
         const auto line = ramp (lineSm, (float) Decibels::decibelsToGain (n1081::lineGainDb ((int) pLine->load())));
         const auto outG = ramp (outSm, (float) Decibels::decibelsToGain (pOut->load()));
         const auto drv  = ramp (drvSm, (float) Decibels::decibelsToGain (cDrive->load()));
-        const auto an   = ramp (anSm, pAnalog->load());
-        const bool anOn = std::abs (an.first) > 1e-4f || std::abs (an.second) > 1e-4f;   // dead centre: untouched
-        const auto anD  = std::make_pair ((float) n1081::analogDrive (an.first), (float) n1081::analogDrive (an.second));
         for (int b = 0; b < 4; ++b) gainSm[b].setTargetValue (pEq->load() > 0.5f ? pGain[b]->load() : 0.f);
         const int hpf = (int) pHpf->load(), lpf = (int) pLpf->load();
         if (hpf != lastHpf || lpf != lastLpf) { for (auto& c : ch) c.setFilters (hpf, lpf); lastHpf = hpf; lastLpf = lpf; }
@@ -372,11 +365,6 @@ private:
         for (int s0 = 0; s0 < m; s0 += sub) {
             const int len = jmin (sub, m - s0);
             updateCoefs (false, len);
-            if (anOn || ch[0].colour != 1.0) {
-                const double t = (s0 + 0.5 * len) / (double) m;
-                const double k = anOn ? n1081::analogColour (an.first + (an.second - an.first) * t) : 1.0;
-                for (auto& c : ch) c.setColour (k);
-            }
             for (int i = 0; i < len; ++i) {
                 const int k = s0 + i;
                 const double t = (double) k / (double) m;
@@ -386,14 +374,8 @@ private:
                     switch (order[stage]) {
                         case ModEq: {                        // 1081: clean trim -> circuit -> output trim, which feeds the next module
                             const double gi = lerp (inG), lg = lerp (line), go = lerp (outG);
-                            if (anOn) {                      // ANALOG: drive the stages, then take the same gain back off
-                                const double d = lerp (anD);
-                                L = ch[0].process (L * gi * d, lg, hpf, lpf) * go / d;
-                                R = ch[1].process (R * gi * d, lg, hpf, lpf) * go / d;
-                            } else {
-                                L = ch[0].process (L * gi, lg, hpf, lpf) * go;
-                                R = ch[1].process (R * gi, lg, hpf, lpf) * go;
-                            }
+                            L = ch[0].process (L * gi, lg, hpf, lpf) * go;
+                            R = ch[1].process (R * gi, lg, hpf, lpf) * go;
                         } break;
                         case ModComp: if (compOn) {          // clean drive into the compressor
                             const double d = lerp (drv); L *= d; R *= d;
@@ -503,7 +485,7 @@ private:
     std::atomic<float>* qThr {}, * qRatio {}, * qAtk {}, * qRel {}, * qMk {}, * qTone {};
     std::atomic<float>* gIn {}, * gThr {}, * gRange {}, * gRel {}, * gFast {}, * gHyst {}, * gPad {};
     std::atomic<float>* rThr {}, * rPad {}, * rRatio {}, * rFast {}, * rAtk {}, * rRel {}, * rAuto {}, * rGain {};
-    std::atomic<float>* pOs {}, * pOsFilt {}, * pAnalog {};
+    std::atomic<float>* pOs {}, * pOsFilt {};
 
     std::unique_ptr<dsp::Oversampling<double>> iir[3];
     n1081::FirOversampler fir[4];
@@ -515,7 +497,7 @@ private:
     n1081::Comp88 c88;
     n1081::Gate gate;
     PvUnit pv;
-    SmoothedValue<float> gainSm[4], lineSm, outSm, inSm, drvSm, anSm;
+    SmoothedValue<float> gainSm[4], lineSm, outSm, inSm, drvSm;
     int lastHpf = -1, lastLpf = -1;
     double lastKey[4] { -1, -1, -1, -1 };
     float lastGain[4] { 99, 99, 99, 99 };
@@ -561,6 +543,104 @@ static Path shapeIcon (int icon, bool alt, Rectangle<float> r)
     return p;
 }
 
+//==============================================================================
+// Compressor / gate knobs drawn as Flexiverb's channel strip compressor knobs (printed numbers around a knob
+// with a gripped skirt; nested pairs with the inner knob's numbers in a red ring), in the 1081's colours.
+struct FlexMark { float prop; String text; };          // position 0 ... 1 along the travel; empty text = a tick
+struct FlexInfo { std::vector<FlexMark> outer, inner; String name; bool dual = false; };
+static std::map<const Slider*, FlexInfo>& flexInfo() { static std::map<const Slider*, FlexInfo> m; return m; }
+static constexpr float kFlexSweep = MathConstants<float>::pi * 0.75f;              // 270 degrees, centred
+static float flexAngle (float prop) { return -kFlexSweep + 2.0f * kFlexSweep * jlimit (0.0f, 1.0f, prop); }
+static constexpr float kFlexNumPt = 10.0f, kFlexNamePt = 11.5f;                     // numbers at a 56 px knob; knob names
+static Font flexFont (float h, bool bold)
+{
+    static Typeface::Ptr semi = Typeface::createSystemTypefaceFor (flexfonts::InterSemiBold, (size_t) flexfonts::InterSemiBoldSize);
+    static Typeface::Ptr bld  = Typeface::createSystemTypefaceFor (flexfonts::InterBold, (size_t) flexfonts::InterBoldSize);
+    return Font (FontOptions (bold ? bld : semi).withHeight (h).withKerningFactor (bold ? 0.06f : 0.0f));
+}
+static float flexLabelH() { return kFlexNamePt + 5.0f; }
+struct FlexGeom { Point<float> c; float d = 40, np = 10, rad = 30, rOuter = 20, rInner = 12, gn = 7, rNum = 20; };
+// single knob: as big as the cell allows, numbers close around it and growing with the knob (Flexiverb ScaleKnob, strip)
+static FlexGeom flexSingle (Rectangle<float> r, int longest)
+{
+    FlexGeom q; r = r.withTrimmedBottom (flexLabelH());
+    const float side = longest > 3 ? 4.6f : 3.6f, base = kFlexNumPt;
+    auto fit = [&r, side] (float n) { return jmin (60.0f, jmin (r.getWidth() - 8.0f - n * side, (r.getHeight() - 5.0f - n * 1.94f) / 0.855f)); };
+    float np = base, d0 = fit (np);
+    for (int it = 0; it < 4; ++it) { np = base * jlimit (0.7f, 1.6f, d0 / 56.0f); d0 = fit (np); }
+    q.d = jmax (16.0f, d0); q.np = base * jlimit (0.7f, 1.6f, q.d / 56.0f);
+    q.rad = q.d * 0.5f + 4.0f + q.np * 0.95f;
+    const float top = q.rad + q.np * 0.5f, bot = jmax (q.d * 0.5f, q.rad * 0.71f + q.np * 0.5f);
+    q.c = { r.getCentreX(), r.getY() + jmax (0.0f, (r.getHeight() - top - bot) * 0.5f) + top };
+    return q;
+}
+// nested pair (Flexiverb DualKnob): outer numbers, then the inner knob's red ring of numbers right around the outer knob
+static FlexGeom flexDual (Rectangle<float> r)
+{
+    FlexGeom q; r = r.withTrimmedBottom (flexLabelH());
+    const float base = kFlexNumPt;
+    auto fit = [&r] (float n)
+    {
+        const float g2 = n * 0.7f, off = 5.0f + g2 * 1.2f + n * 0.95f;
+        return jmin (r.getWidth() * 0.5f - off - n * 0.9f - 1.0f, (r.getHeight() - 2.0f - n - 1.71f * off) / 1.71f);
+    };
+    float np = base, ro = jmin (52.0f, fit (np));
+    for (int it = 0; it < 4; ++it) { np = base * jlimit (0.7f, 1.6f, ro * 2.0f / 56.0f); ro = jmin (52.0f, fit (np)); }
+    q.rOuter = jmax (10.0f, ro); q.np = base * jlimit (0.7f, 1.6f, q.rOuter * 2.0f / 56.0f);
+    q.gn = q.np * 0.7f; q.rNum = 5.0f + q.gn * 1.2f + q.np * 0.95f; q.rInner = q.rOuter * 0.62f;
+    const float top = q.rOuter + q.rNum + q.np * 0.5f, bot = jmax (q.rOuter, (q.rOuter + q.rNum) * 0.71f + q.np * 0.5f);
+    q.c = { r.getCentreX(), r.getY() + jmax (0.0f, (r.getHeight() - top - bot) * 0.5f) + top };
+    return q;
+}
+static void flexScale (Graphics& g, Point<float> c, float radius, const std::vector<FlexMark>& marks, Colour col, float fontH)
+{
+    g.setFont (flexFont (fontH, false));
+    for (auto& m : marks) {
+        const float a = flexAngle (m.prop);
+        if (m.text.isEmpty()) {
+            g.setColour (col.withAlpha (0.4f));
+            g.drawLine (Line<float> (c.getPointOnCircumference (radius - fontH * 0.9f, a), c.getPointOnCircumference (radius - fontH * 0.65f, a)), 0.8f);
+            continue;
+        }
+        g.setColour (col.withAlpha (0.55f));
+        g.drawLine (Line<float> (c.getPointOnCircumference (radius - fontH * 0.95f, a), c.getPointOnCircumference (radius - fontH * 0.55f, a)), 1.0f);
+        g.setColour (col);
+        g.drawText (m.text, Rectangle<float> (60, fontH + 2).withCentre (c.getPointOnCircumference (radius, a)), Justification::centred, false);
+    }
+}
+static void flexBody (Graphics& g, Rectangle<float> k, float angle, Colour body, Colour pointer, bool skirt)
+{
+    const float d = k.getWidth();
+    if (body.getSaturation() < 0.3f) {                 // dark / grey knobs: flat, no exaggerated light and shadow
+        g.setColour (Colours::black.withAlpha (0.25f)); g.fillEllipse (k.translated (0.6f, 1.0f));
+        if (skirt) {
+            g.setColour (body.brighter (0.12f)); g.fillEllipse (k);
+            g.setColour (Colours::black.withAlpha (0.12f));
+            for (int i = 0; i < 36; ++i) { const float a = i * MathConstants<float>::twoPi / 36.0f; g.drawLine (Line<float> (k.getCentre().getPointOnCircumference (d * 0.43f, a), k.getCentre().getPointOnCircumference (d * 0.5f, a)), 0.6f); }
+            k = k.reduced (d * 0.1f);
+        }
+        g.setColour (body); g.fillEllipse (k);
+        g.setColour (Colours::black.withAlpha (0.35f)); g.drawEllipse (k, 0.8f);
+    } else {
+        g.setColour (Colours::black.withAlpha (0.45f)); g.fillEllipse (k.translated (1.5f, 2.5f));
+        if (skirt) {
+            ColourGradient gr (body.brighter (0.3f), k.getX(), k.getY(), body.darker (0.45f), k.getRight(), k.getBottom(), false); gr.addColour (0.5, body);
+            g.setGradientFill (gr); g.fillEllipse (k);
+            g.setColour (Colours::black.withAlpha (0.25f));
+            for (int i = 0; i < 36; ++i) { const float a = i * MathConstants<float>::twoPi / 36.0f; g.drawLine (Line<float> (k.getCentre().getPointOnCircumference (d * 0.43f, a), k.getCentre().getPointOnCircumference (d * 0.5f, a)), 0.8f); }
+            k = k.reduced (d * 0.1f);
+        }
+        g.setGradientFill (ColourGradient (body.brighter (0.25f), k.getCentreX(), k.getY(), body.darker (0.3f), k.getCentreX(), k.getBottom(), false));
+        g.fillEllipse (k);
+        g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.10f), k.getCentreX(), k.getY(), Colours::transparentWhite, k.getCentreX(), k.getCentreY(), false));
+        g.fillEllipse (k.reduced (1.5f));
+        g.setColour (Colours::black.withAlpha (0.4f)); g.drawEllipse (k, 0.8f);
+    }
+    g.setColour (pointer);
+    const auto c = k.getCentre(); const float r = k.getWidth() * 0.5f;
+    g.drawLine (Line<float> (c.getPointOnCircumference (r * 0.25f, angle), c.getPointOnCircumference (r * 0.95f, angle)), 2.2f);
+}
+
 class KnobLnF : public LookAndFeel_V4
 {
 public:
@@ -577,6 +657,13 @@ public:
     }
     void drawRotarySlider (Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider& s) override
     {
+        if ((bool) s.getProperties()["flexInner"]) {        // the inner knob of a nested pair: just its cap
+            const auto k = s.getLocalBounds().toFloat().reduced (1.0f);
+            flexBody (g, k, flexAngle (pos), s.findColour (Slider::rotarySliderFillColourId), Colours::white, false);
+            return;
+        }
+        const auto fi = flexInfo().find (&s);
+        if (fi != flexInfo().end()) { drawFlex (g, s, pos, fi->second); return; }
         const auto cap = s.findColour (Slider::rotarySliderFillColourId);
         const bool stepped = s.getProperties()["stepped"];
         const bool ring = s.getProperties()["ring"], centre = s.getProperties()["centre"];
@@ -602,6 +689,27 @@ public:
         const float rOut = body.getWidth() * 0.5f - 1;
         if (ring) g.drawLine ({ c.getPointOnCircumference (rOut * 0.74f, ang), c.getPointOnCircumference (rOut, ang) }, 3.0f);   // pointer on the skirt
         else g.drawLine ({ c.getPointOnCircumference (d * 0.08f, ang), c.getPointOnCircumference (rOut, ang) }, 2.4f);
+    }
+    static void drawFlex (Graphics& g, Slider& s, float pos, const FlexInfo& fi)
+    {
+        const auto r = s.getLocalBounds().toFloat();
+        const auto body = s.findColour (Slider::rotarySliderFillColourId);
+        const Colour nums = col::legend.withAlpha (0.85f), red (0xffff6a4a);
+        if (fi.dual) {
+            const auto q = flexDual (r);
+            g.setColour (red.withAlpha (0.6f));
+            for (auto& m : fi.inner) { const float a = flexAngle (m.prop); g.drawLine (Line<float> (q.c.getPointOnCircumference (q.rOuter + 1.5f, a), q.c.getPointOnCircumference (q.rOuter + 4.5f, a)), 1.0f); }
+            flexScale (g, q.c, q.rOuter + 5.0f + q.gn * 0.6f, fi.inner, red, q.gn);
+            flexScale (g, q.c, q.rOuter + q.rNum, fi.outer, col::legend.withAlpha (0.9f), q.np);
+            flexBody (g, Rectangle<float> (q.rOuter * 2, q.rOuter * 2).withCentre (q.c), flexAngle (pos), body, col::legend, true);
+        } else {
+            int longest = 0; for (auto& m : fi.outer) longest = jmax (longest, m.text.length());
+            const auto q = flexSingle (r, longest);
+            flexScale (g, q.c, q.rad, fi.outer, nums, q.np);
+            flexBody (g, Rectangle<float> (q.d, q.d).withCentre (q.c), flexAngle (pos), body, col::legend, true);
+        }
+        g.setFont (flexFont (kFlexNamePt, true)); g.setColour (col::legend);
+        g.drawFittedText (fi.name, r.withTop (r.getBottom() - flexLabelH()).toNearestInt(), Justification::centred, 1, 0.8f);
     }
     void drawButtonBackground (Graphics& g, Button& b, const Colour&, bool over, bool down) override
     {
@@ -736,7 +844,9 @@ class ModulePanel : public Component
 {
 public:
     ModulePanel (N1081Processor& p, KnobLnF& l) : proc (p) { setLookAndFeel (&l); }
-    ~ModulePanel() override { setLookAndFeel (nullptr); }
+    ~ModulePanel() override { for (auto* k : flexed) flexInfo().erase (k); setLookAndFeel (nullptr); }
+    // a panel's attachments must go before its knobs and buttons (they are members of the panel subclass)
+    void releaseAttachments() { attachments.clear(); buttonAtt.clear(); }
     std::function<void (int dir)> onMove;          // -1 = left (earlier), +1 = right (later)
 protected:
     void knob (FineKnob& s, const char* id, Colour cap, bool stepped, std::function<String (double)> text = {})
@@ -813,6 +923,37 @@ protected:
         const int d = (int) std::round (size * 0.58f);
         inner.setBounds (x + size / 2 - d / 2, y + size / 2 - d / 2, d, d);
     }
+    // Flexiverb-style knobs: printed numbers (values in the parameter's own units), the name under the knob
+    using Marks = std::vector<std::pair<double, String>>;
+    static std::vector<FlexMark> toMarks (Slider& s, const Marks& m)
+    {
+        std::vector<FlexMark> v; for (auto& x : m) v.push_back ({ (float) s.valueToProportionOfLength (x.first), x.second }); return v;
+    }
+    void flexKnob (FineKnob& s, const String& name, const Marks& m)
+    {
+        auto& fi = flexInfo()[&s]; fi.outer = toMarks (s, m); fi.name = name; fi.dual = false; flexed.push_back (&s);
+        s.setRotaryParameters (MathConstants<float>::pi * 1.25f, MathConstants<float>::pi * 2.75f, true);
+        s.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+        s.setPopupDisplayEnabled (true, false, this);
+    }
+    void flexPair (FineKnob& o, CentreKnob& i, const String& name, const Marks& mo, const Marks& mi)
+    {
+        flexKnob (o, name, mo);
+        auto& fi = flexInfo()[&o]; fi.inner = toMarks (i, mi); fi.dual = true;
+        o.getProperties().set ("ring", false);
+        i.getProperties().set ("flexInner", true);
+        i.setRotaryParameters (MathConstants<float>::pi * 1.25f, MathConstants<float>::pi * 2.75f, true);
+        i.setPopupDisplayEnabled (true, false, this);
+        i.onValueChange = [&o, &i] { o.updateText(); o.repaint(); i.repaint(); };
+    }
+    void flexPlace (Slider& s, Rectangle<int> cell) { s.setBounds (cell); }
+    void flexPlace (FineKnob& o, CentreKnob& i, Rectangle<int> cell)
+    {
+        o.setBounds (cell);
+        const auto q = flexDual (o.getLocalBounds().toFloat());
+        const int d = (int) std::round (q.rInner * 2.0f) + 2;
+        i.setBounds (Rectangle<int> (d, d).withCentre ((q.c + cell.getPosition().toFloat()).toInt()));
+    }
     void paintPanel (Graphics& g, Colour top, Colour bottom, const String& title, bool centredTitles = false)
     {
         g.setGradientFill (ColourGradient (top, 0, 0, bottom, 0, (float) getHeight(), false));
@@ -839,6 +980,7 @@ protected:
     std::vector<std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment>> attachments;
     std::vector<std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment>> buttonAtt;
     std::vector<Caption> rows, captions;
+    std::vector<const Slider*> flexed;
 };
 
 //==============================================================================
@@ -995,42 +1137,69 @@ private:
     int hover = -1, drag = -1;
 };
 
-// slim LED-style meter: IN / OUT in VU (0 VU = +4 dBu), GR in dB of gain reduction
-class LedMeter : public Component
+// VU meter: cream face and needle. IN / OUT in VU (0 VU = +4 dBu); GR: the needle rests on 0 and falls with the gain reduction
+class VuMeter : public Component
 {
 public:
-    explicit LedMeter (N1081Processor& p) : proc (p) {}
-    void reset() { level = proc.vuMode == 2 ? 0.0 : -30.0; repaint(); }
+    explicit VuMeter (N1081Processor& p) : proc (p) {}
+    void reset() { level = proc.vuMode == 2 ? 0.0 : -20.0; repaint(); }
     void tick()
     {
         double target;
-        if (proc.vuMode == 2) target = proc.vuGr.load();
-        else target = jlimit (-30.0, 6.0, 20.0 * std::log10 ((proc.vuMode == 0 ? proc.vuIn.load() : proc.vuOut.load()) + 1e-9) + n1081::kDbuOffset - 4.0);
-        level += (target - level) * 0.2;
+        if (proc.vuMode == 2) target = -proc.vuGr.load();
+        else target = jlimit (-22.0, 4.0, 20.0 * std::log10 ((proc.vuMode == 0 ? proc.vuIn.load() : proc.vuOut.load()) + 1e-9) + n1081::kDbuOffset - 4.0);
+        level += (target - level) * 0.16;                      // ~300 ms needle at 30 Hz
         repaint();
     }
     void paint (Graphics& g) override
     {
         auto r = getLocalBounds().toFloat();
-        g.setColour (col::well); g.fillRoundedRectangle (r, 3);
-        auto in = r.reduced (2.0f);
-        const bool gr = proc.vuMode == 2;
-        const float frac = gr ? jlimit (0.f, 1.f, (float) level / 20.f) : jlimit (0.f, 1.f, (float) (level + 30.0) / 36.f);
-        const float zero = in.getX() + in.getWidth() * (30.f / 36.f);
-        auto fill = in.withWidth (in.getWidth() * frac);
-        if (gr) { g.setColour (col::lampOn); g.fillRect (fill); }
-        else {
-            g.setColour (Colour (0xff7fc97f)); g.fillRect (fill.withRight (jmin (fill.getRight(), zero)));
-            if (fill.getRight() > zero) { g.setColour (Colour (0xffc0392b)); g.fillRect (fill.withLeft (zero)); }
+        g.setColour (Colour (0xff1c2024)); g.fillRoundedRectangle (r, 6);
+        g.setColour (Colours::white.withAlpha (0.10f)); g.drawRoundedRectangle (r.reduced (0.5f), 6, 1.0f);
+        auto f = r.reduced (5.0f);
+        g.setGradientFill (ColourGradient (col::vuFace.brighter (0.06f), 0, f.getY(), col::vuFace.darker (0.12f), 0, f.getBottom(), false));
+        g.fillRoundedRectangle (f, 3);
+        Graphics::ScopedSaveState ss (g);
+        g.reduceClipRegion (f.toNearestInt());
+        g.setGradientFill (ColourGradient (Colour (0x59ffd68c), f.getCentreX(), f.getBottom() + f.getHeight() * 0.05f,
+                                           Colour (0x00ffd68c), f.getCentreX() + f.getWidth() * 0.75f, f.getBottom(), true));
+        g.fillRect (f);
+        const float R = f.getWidth() * 0.60f;
+        const Point<float> c (f.getCentreX(), f.getY() + f.getHeight() * 0.36f + R * 0.80f);
+        const float amin = -0.88f, amax = 0.88f;
+        static const float vals[] = { -20, -10, -7, -5, -3, -2, -1, 0, 1, 2, 3 };
+        static const float pos[]  = { 0.0f, 0.22f, 0.34f, 0.44f, 0.56f, 0.63f, 0.70f, 0.77f, 0.85f, 0.93f, 1.0f };
+        auto angOf = [&] (float v) {
+            float p = 0;
+            if (v <= -20) p = 0; else if (v >= 3) p = 1;
+            else for (int i = 0; i < 10; ++i) if (v <= vals[i + 1]) { p = pos[i] + (v - vals[i]) / (vals[i + 1] - vals[i]) * (pos[i + 1] - pos[i]); break; }
+            return amin + (amax - amin) * p;
+        };
+        const Colour ink (0xff2b2116), red (0xffc0392b);
+        { Path a; a.addCentredArc (c.x, c.y, R * 0.80f, R * 0.80f, 0, amin, angOf (0), true); g.setColour (ink); g.strokePath (a, PathStrokeType (1.2f)); }
+        { Path a; a.addCentredArc (c.x, c.y, R * 0.805f, R * 0.805f, 0, angOf (0), amax, true); g.setColour (red); g.strokePath (a, PathStrokeType (4.0f)); }
+        g.setFont (uiFont (9.0f, true));
+        for (float v : vals) {
+            const float a = angOf (v); const bool hot = v > 0;
+            g.setColour (hot ? red : ink);
+            g.drawLine (Line<float> (c.getPointOnCircumference (R * 0.80f, a), c.getPointOnCircumference (R * 0.88f, a)), 1.2f);
+            g.drawText (hot ? "+" + String ((int) v) : String ((int) std::abs (v)), Rectangle<float> (24, 10).withCentre (c.getPointOnCircumference (R * 0.95f, a)), Justification::centred);
         }
-        g.setColour (col::well);
-        for (float x = in.getX() + 5; x < in.getRight(); x += 5) g.drawVerticalLine ((int) x, in.getY(), in.getBottom());
-        g.setColour (col::legend); g.setFont (uiFont (10.5f, true));
-        const String t = gr ? "GR " + String (-level, 1) : (level <= -29.9 ? String ("-30 VU") : signedDb (level, 1) + " VU");
-        g.drawText (t, getLocalBounds().reduced (5, 0), Justification::centredRight);
+        g.setColour (ink.withAlpha (0.55f));
+        for (float p = 0.05f; p < 1.0f; p += 0.1f) { const float a = amin + (amax - amin) * p; g.drawLine (Line<float> (c.getPointOnCircumference (R * 0.80f, a), c.getPointOnCircumference (R * 0.835f, a)), 0.8f); }
+        g.setColour (ink); g.setFont (uiFont (jlimit (10.0f, 16.0f, f.getHeight() * 0.2f), true));
+        g.drawText (proc.vuMode == 2 ? "GR" : "VU", Rectangle<float> (60, 18).withCentre ({ f.getCentreX(), f.getY() + f.getHeight() * 0.66f }), Justification::centred);
+        // needle
+        const float na = angOf ((float) level);
+        g.setColour (Colours::black.withAlpha (0.25f));
+        g.drawLine (Line<float> (c.getPointOnCircumference (R * 0.40f, na).translated (1.5f, 1.5f), c.getPointOnCircumference (R * 0.90f, na).translated (1.5f, 1.5f)), 1.4f);
+        g.setColour (Colour (0xff1a1410));
+        g.drawLine (Line<float> (c.getPointOnCircumference (R * 0.40f, na), c.getPointOnCircumference (R * 0.90f, na)), 1.4f);
+        g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.28f), 0, f.getY(), Colours::transparentWhite, 0, f.getY() + f.getHeight() * 0.5f, false));
+        g.fillRect (f.withHeight (f.getHeight() * 0.45f));
     }
 private:
-    N1081Processor& proc; double level = 0;
+    N1081Processor& proc; double level = -20;
 };
 
 //==============================================================================
@@ -1075,14 +1244,10 @@ public:
         concentric (cHpf, cLpf, ids::hpf, ids::lpf, col::capGrey, col::capGrey.darker (0.25f), true, true);
         for (int b = 0; b < 4; ++b) concentric (cFreq[b], cGain[b], ids::freq[b], ids::gain[b], caps[b], col::capBlack.brighter (0.25f), true, false, {}, db);
 
-        knob (analog, ids::analog, col::capGrey, false, [] (double v) { return "ANALOG " + signedDb (v, 0); });
-        analog.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
-        analog.setPopupDisplayEnabled (true, true, nullptr, 1200);
-        analog.setTooltip ("ANALOG: 0 = the circuit as modelled.  Down to -50 cleaner (no harmonics), up to +50 more colour.  "
-                           "Level compensated.  Double-click: 0");
         arrows (26, 104);
         setSize (kW, kH);
     }
+    ~EqPanel() override { releaseAttachments(); }
     Rectangle<int> toolArea() const { return { kOutX, 14, kOutW, 112 }; }
     void refresh() { for (int b = 0; b < 4; ++b) qk[b].updateText(); resized(); repaint(); }
 
@@ -1093,8 +1258,6 @@ public:
         g.setFont (uiFont (11.f, false)); g.setColour (col::dim);
         g.drawText ("CHANNEL AMPLIFIER", 26, 60, 130, 14, Justification::left);
         g.drawText ("CIRCUIT MODEL", 26, 76, 130, 14, Justification::left);
-        g.setFont (uiFont (9.5f, true));
-        g.drawText ("ANALOG", 74, 102, 38, 12, Justification::right);
     }
 
     void resized() override
@@ -1105,7 +1268,6 @@ public:
         for (auto* c : std::initializer_list<Component*> { &cHpf, &cLpf, &cFreq[0], &cFreq[1], &cFreq[2], &cFreq[3], &cGain[0], &cGain[1], &cGain[2], &cGain[3] }) c->setVisible (cmp);
         const int lower = cmp ? 0 : 36;                       // classic knobs: the controls sit at the bottom of the dark panels; the graph gets the room
         graph.setBounds (156, 14, kOutX - 156 - 8, 112 + lower);
-        analog.setBounds (114, 90, 36, 36);
         const int top = 138 + lower, h = getHeight() - top - 12;
         const int off = cmp ? jmax (0, (h - (kHc - top - 12)) / 2) : 0;     // compact knobs centred if the strip is taller
         const int btnY = cmp ? h - 32 : 228;                                  // all shape / phase / EQ buttons on one line
@@ -1162,7 +1324,7 @@ private:
     }
 
     Graph graph;
-    FineKnob inGain, line, hpf, lpf, out, freq[4], gain[4], analog, cHpf, cFreq[4];
+    FineKnob inGain, line, hpf, lpf, out, freq[4], gain[4], cHpf, cFreq[4];
     CentreKnob cLpf, cGain[4];
     QKnob qk[4];
     CurveButton alt[4];
@@ -1173,19 +1335,27 @@ private:
 // Dynamics: compressor (2254 diode bridge, VCA = PlateVerb's clean VCA, or the Neve 88R) and the 88R gate in one panel
 static String msShort (double v) { return v < 1 ? String (v, 2) : v < 1000 ? String (v, v < 10 ? 1 : 0) : String (v / 1000.0, 1) + "s"; }
 
+// the preset menu: rebuilt each time it opens, so new user presets show up at once
+class PresetBox : public ComboBox
+{
+public:
+    std::function<void()> onBuild;
+    void showPopup() override { if (onBuild) onBuild(); ComboBox::showPopup(); }
+};
+
 class DynPanel : public ModulePanel, private Timer
 {
 public:
-    static constexpr int kCols = 6, kColW = 70;
-    static constexpr int kW = 12 * 2 + kCols * kColW;
+    static constexpr int kW = 624;                       // wide enough for knobs with their numbers printed around them
     std::function<void()> onGateOrder;                   // flip gate before / after the compressor
     std::function<bool()> gateFirst;
-    DynPanel (N1081Processor& p, KnobLnF& l) : ModulePanel (p, l), meter (p)
+    // drag the panel by its top strip to the other side of the EQ
+    std::function<void (const MouseEvent&)> onDragStart, onDragMove, onDragEnd;
+    DynPanel (N1081Processor& p, KnobLnF& l) : ModulePanel (p, l), vu (p)
     {
         presets.setTextWhenNothingSelected ("PRESETS");
-        const auto& list = presetList();
-        for (int i = 0; i < (int) list.size(); ++i) presets.addItem (list[(size_t) i].name, i + 1);
-        presets.onChange = [this] { const int i = presets.getSelectedItemIndex(); if (i >= 0) { applyPreset (presetList()[(size_t) i]); presets.setSelectedId (0, dontSendNotification); } };
+        presets.onBuild = [this] { buildPresetMenu(); };
+        presets.onChange = [this] { const int id = presets.getSelectedId(); presets.setSelectedId (0, dontSendNotification); if (id > 0) presetChosen (id); };
         addAndMakeVisible (presets);
 
         type.addItemList ({ "2254", "VCA", "88R" }, 1);
@@ -1198,10 +1368,15 @@ public:
 
         onOff (compIn, ids::cIn);
         titleX = 14 + kSmallW + 8;
-        addAndMakeVisible (meter);
-        meterMode.onClick = [this] { proc.vuMode = (proc.vuMode + 1) % 3; syncVu(); meter.reset(); };
-        meterMode.setTooltip ("Meter: IN / OUT level of the compressor, or GR (gain reduction)");
-        addAndMakeVisible (meterMode);
+        addAndMakeVisible (vu);
+        const char* vn[3] = { "IN", "OUT", "GR" };
+        const char* vt[3] = { "VU: compressor input level", "VU: compressor output level", "VU: gain reduction" };
+        for (int i = 0; i < 3; ++i) {
+            vuKey[i].setButtonText (vn[i]); vuKey[i].setTooltip (vt[i]);
+            vuKey[i].onClick = [this, i] { proc.vuMode = i; syncVu(); vu.reset(); };
+            vuKey[i].getProperties().set ("text", true);
+            addAndMakeVisible (vuKey[i]);
+        }
 
         const Colour dark = col::capGrey.darker (0.35f), red = col::capRed, blue = col::capBlue, grey = col::capGrey;
         auto num = [] (double v) { return signedDb (v, 1); };
@@ -1216,7 +1391,7 @@ public:
         concentric (kThr, kRatio, ids::kThr, ids::kRatio, blue, dark, true, true, [] (double v) { return signedDb (n1081::compThrDbu ((int) std::round (v))); });
         concentric (kRec, kGain, ids::kRec, ids::kGain, grey, red, true, true, {}, [] (double v) { return signedDb (n1081::compGainDb ((int) std::round (v))); });
         concentric (kLim, kLimRec, ids::kLimLvl, ids::kLimRec, grey, dark, true, true, [] (double v) { return signedDb (n1081::limThrDbu ((int) std::round (v))); });
-        kLim.setTooltip ("Limiter level in dBu (ring) / limiter recovery (cap)");
+        kLim.setTooltip ("Limiter level in dBu (outer) / limiter recovery (inner)");
         button (kComp, ids::kComp, "COMP");
         button (kFast, ids::kFast, "FAST");
         button (kLimit, ids::kLim, "LIMIT");
@@ -1230,10 +1405,10 @@ public:
         concentric (rThr, rRatio, ids::rThr, ids::rRatio, blue, dark, false, false,
                     [rPadP] (double v) { return signedDb (v - (rPadP->load() > 0.5f ? 20.0 : 0.0), 1); },
                     [] (double v) { return v >= 29.95 ? String ("inf") : String (v, 1) + ":1"; });
-        rThr.setTooltip ("Threshold in dBu (ring, +20 ... -10; with -20 dB: 0 ... -30) / ratio (cap, 1:1 ... inf)");
+        rThr.setTooltip ("Threshold in dBu (outer, +20 ... -10; with -20 dB: 0 ... -30) / ratio (inner, 1:1 ... inf)");
         concentric (rAtk, rRel, ids::rAtk, ids::rRel, grey, dark, false, false,
                     [] (double v) { return String (v, 1); }, msShort);
-        rAtk.setTooltip ("Attack 3 ... 7 ms (FAST: 1 ... 7 ms) (ring) / release 10 ms ... 3 s (cap); AUTO: programme dependent release");
+        rAtk.setTooltip ("Attack 3 ... 7 ms (FAST: 1 ... 7 ms) (outer) / release 10 ms ... 3 s (inner); AUTO: programme dependent release");
         knob (rGain, ids::rGain, red.darker (0.3f), false, num);
         button (rFast, ids::rFast, "FAST");
         button (rAuto, ids::rAuto, "AUTO");
@@ -1245,10 +1420,10 @@ public:
         concentric (gThr, gRange, ids::gThr, ids::gRange, blue, dark, false, false,
                     [gPadP] (double v) { return signedDb (v - (gPadP->load() > 0.5f ? 40.0 : 0.0), 1); },
                     [] (double v) { return String (v, 1); });
-        gThr.setTooltip ("Threshold in dBu (ring, -25 ... +15; with -40 dB: -65 ... -25) / range (cap, 0 ... 60 dB)");
+        gThr.setTooltip ("Threshold in dBu (outer, -25 ... +15; with -40 dB: -65 ... -25) / range (inner, 0 ... 60 dB)");
         concentric (gRel, gHyst, ids::gRel, ids::gHyst, grey, dark, false, false, msShort,
                     [] (double v) { return v < 0.1 ? String ("EXP") : String (v, 1); });
-        gRel.setTooltip ("Release 10 ms ... 3 s (ring) / hysteresis 0 ... 25 dB (cap); fully down = 1:2 expander");
+        gRel.setTooltip ("Release 10 ms ... 3 s (outer) / hysteresis 0 ... 25 dB (inner); fully down = 1:2 expander");
         button (gFast, ids::gFast, "FAST");
         gFast.setTooltip ("Attack 500 us, FAST: 50 us");
         button (gPad, ids::gPad, "-40 dB");
@@ -1258,8 +1433,38 @@ public:
         gOrder.setButtonText ("POST");
         addAndMakeVisible (gOrder);
 
-        for (auto* s : std::initializer_list<Slider*> { &mixK, &scK, &drvK, &vMk, &rGain }) s->getProperties().set ("small", true);
-        for (auto* b : std::initializer_list<Button*> { &compIn, &meterMode, &kComp, &kFast, &kLimit, &vTone, &rFast, &rAuto, &rPad, &gIn, &gFast, &gPad, &gOrder })
+        // the knobs as Flexiverb's channel strip compressor: printed numbers around them, nested pairs with a red inner ring
+        auto steps = [] (int n, std::function<String (int)> f) { Marks m; for (int i = 0; i < n; ++i) m.push_back ({ (double) i, f (i) }); return m; };
+        auto every = [] (double lo, double hi, double lab, double tick, bool plus) {
+            Marks m;
+            for (double v = lo; v <= hi + 1e-6; v += tick) {
+                const double k = std::fmod (v - lo, lab);
+                const bool l = std::abs (k) < 1e-6 || std::abs (k - lab) < 1e-6;
+                m.push_back ({ v, l ? (plus && v > 0 ? "+" : "") + String ((int) std::round (v)) : String() });
+            }
+            return m; };
+        flexKnob (mixK, "MIX", every (0, 100, 20, 10, false));
+        flexKnob (scK, "SC HPF", { { 0, "OFF" }, { 1, "50" }, { 2, "80" }, { 3, "120" }, { 4, "160" }, { 5, "250" } });
+        flexKnob (drvK, "DRIVE", every (-18, 18, 6, 3, true));
+        flexPair (kThr, kRatio, "THR / RATIO",
+                  steps (16, [] (int i) { return i % 5 == 0 ? signedDb (n1081::compThrDbu (i)) : String(); }),
+                  { { 0, "1.5" }, { 1, "2" }, { 2, "3" }, { 3, "4" }, { 4, "6" } });
+        flexPair (kRec, kGain, "REC / GAIN", { { 0, "400" }, { 1, "800" }, { 2, "1.5s" }, { 3, "A" } },
+                  steps (11, [] (int i) { return i % 2 == 0 ? String ((int) n1081::compGainDb (i)) : String(); }));
+        flexPair (kLim, kLimRec, "LIMIT / REC",
+                  steps (9, [] (int i) { return i % 2 == 0 ? signedDb (n1081::limThrDbu (i)) : String(); }),
+                  { { 0, "100" }, { 1, "200" }, { 2, "800" }, { 3, "A" } });
+        flexPair (vThr, vRatio, "THR / RATIO", every (-80, 0, 20, 10, false), { { 1, "1" }, { 2, "2" }, { 4, "4" }, { 10, "10" }, { 20, "20" } });
+        flexPair (vAtk, vRel, "ATK / REL ms", { { 0.05, ".05" }, { 0.2, ".2" }, { 1, "1" }, { 3, "3" }, { 10, "10" }, { 30, "30" }, { 100, "100" }, { 300, "300" } },
+                  { { 20, "20" }, { 100, "100" }, { 500, "500" }, { 2000, "2k" }, { 10000, "10k" } });
+        flexKnob (vMk, "MAKEUP", every (0, 24, 6, 3, false));
+        flexPair (rThr, rRatio, "THR / RATIO", every (-10, 20, 10, 5, true), { { 1, "1" }, { 2, "2" }, { 4, "4" }, { 10, "10" }, { 30, "inf" } });
+        flexPair (rAtk, rRel, "ATK / REL ms", every (3, 7, 1, 1, false), { { 10, "10" }, { 100, "100" }, { 300, "300" }, { 1000, "1k" }, { 3000, "3k" } });
+        flexKnob (rGain, "GAIN", every (0, 30, 10, 5, false));
+        flexPair (gThr, gRange, "THR / RANGE", every (-25, 15, 10, 5, true), every (0, 60, 20, 10, false));
+        flexPair (gRel, gHyst, "REL / HYST", { { 10, "10" }, { 100, "100" }, { 300, "300" }, { 1000, "1k" }, { 3000, "3k" } }, every (0, 25, 5, 5, false));
+
+        for (auto* b : std::initializer_list<Button*> { &compIn, &kComp, &kFast, &kLimit, &vTone, &rFast, &rAuto, &rPad, &gIn, &gFast, &gPad, &gOrder })
             b->getProperties().set ("text", true);
 
         arrows (14, 44);
@@ -1268,12 +1473,16 @@ public:
         layoutModel();
         startTimerHz (30);
     }
-    void syncVu() { const char* n[3] = { "IN", "OUT", "GR" }; meterMode.setButtonText (n[jlimit (0, 2, proc.vuMode)]); }
+    ~DynPanel() override { typeAtt.reset(); releaseAttachments(); }
+    void syncVu() { for (int i = 0; i < 3; ++i) vuKey[i].setToggleState (proc.vuMode == i, dontSendNotification); vu.repaint(); }
 
     void paint (Graphics& g) override
     {
         const char* names[3] = { "2254", "VCA", "88R" };
         paintPanel (g, col::comp.brighter (0.05f), col::compDark, names[model()]);
+        // grip: the top strip moves the panel
+        g.setColour (col::legend.withAlpha (0.35f));
+        for (int i = 0; i < 3; ++i) for (int j = 0; j < 2; ++j) g.fillEllipse (Rectangle<float> (2.6f, 2.6f).withCentre ({ kW * 0.5f - 6.0f + i * 6.0f, 22.0f + j * 6.0f }));
         g.setColour (col::legend); g.setFont (uiFont (14.f, true));
         g.drawText ("GATE", gateTitle, Justification::left);
         const float a = proc.gateAtten.load();
@@ -1300,60 +1509,67 @@ public:
         rows.clear(); captions.clear();
         const int m = model();
         const int h = getHeight();
-        // every knob the same size: as big as the panel height allows, up to the classic THR / RATIO size
-        const int ks = jmin (66, (h - 218) / 2);
-        const int spare = jmax (0, h - 10 - (208 + 2 * ks)), gap = spare / 4;
         compIn.setBounds (14, 13, kSmallW, kBtnH);
         presets.setBounds (kW - 14 - 84, 13, 84, kBtnH);
-        meter.setBounds (66, 44, kW - 14 - kSmallW - 6 - 66, 20);
-        meterMode.setBounds (kW - 14 - kSmallW, 43, kSmallW, 22);
+        // VU in the middle of the header, IN / OUT / GR beside it
+        const int vh = jlimit (50, 92, h - 354), vw = (int) std::round (vh * 2.6f);
+        const int vx = (kW - vw) / 2, vy = 44;
+        vu.setBounds (vx, vy, vw, vh);
+        const int kh = jmin (22, (vh - 4) / 3);
+        for (int i = 0; i < 3; ++i) vuKey[i].setBounds (vx + vw + 10, vy + i * (vh - kh) / 2, kSmallW, kh);
 
-        int cx[kCols]; for (int i = 0; i < kCols; ++i) cx[i] = 12 + kColW / 2 + i * kColW;
-        const int colW = kColW - 2;
-        const int y0 = 68 + gap, ra = y0 + 6, top = ra + 24 + 6 + gap / 2;
+        const int y0 = vy + vh + 6, ra = y0 + 6, top = ra + 24 + 4;
+        const int kr = jmax (60, ((h - 10) - top - 6 - 30 - 6) / 2);          // one knob row (compressor) and the gate's row: same height
+        // cells: a nested pair gets 1.3x the room of a single knob
+        struct Cell { Slider* o; CentreKnob* i; };
+        std::vector<Cell> cells;
+        if (m == 0)      cells = { { &mixK, nullptr }, { &scK, nullptr }, { &kThr, &kRatio }, { &kRec, &kGain }, { &kLim, &kLimRec }, { &drvK, nullptr } };
+        else if (m == 1) cells = { { &mixK, nullptr }, { &scK, nullptr }, { &vThr, &vRatio }, { &vAtk, &vRel }, { &vMk, nullptr }, { &drvK, nullptr } };
+        else             cells = { { &mixK, nullptr }, { &scK, nullptr }, { &rThr, &rRatio }, { &rAtk, &rRel }, { &rGain, nullptr }, { &drvK, nullptr } };
+        float units = 0; for (auto& c : cells) units += c.i ? 1.3f : 1.0f;
+        const float unit = (kW - 24) / units;
+        float x = 12; int cx[6] {};
+        for (size_t k = 0; k < cells.size(); ++k) {
+            const float w = cells[k].i ? unit * 1.3f : unit;
+            const Rectangle<int> cell ((int) std::round (x), top, (int) std::round (w), kr);
+            cx[k] = cell.getCentreX();
+            if (cells[k].i) flexPlace (*static_cast<FineKnob*> (cells[k].o), *cells[k].i, cell); else flexPlace (*cells[k].o, cell);
+            x += w;
+        }
         // type selector, and the type's switches above the knobs they belong to
         type.setBounds (cx[0] - 30, ra, 60, 24);
         auto sw = [&] (Button& b, int centre, int w) { b.setBounds (centre - w / 2, ra, w, 24); };
         if (m == 0)      { sw (kComp, cx[2], 56); sw (kFast, cx[3], 56); sw (kLimit, cx[4], 56); }
         else if (m == 1) { sw (vTone, cx[2], 66); }
         else             { sw (rPad, cx[2], 56); sw (rFast, cx[3] - 18, 36); sw (rAuto, cx[3] + 18, 36); }
-        // MIX under the type selector, SC HPF next to it, then the type's own knobs, DRIVE last
-        put (mixK, "MIX", cx[0], top, ks, colW);
-        put (scK, "SC HPF", cx[1], top, ks, colW);
-        if (m == 0) {
-            putConcentric (kThr, kRatio, "THR / RATIO", cx[2], top, ks, colW);
-            putConcentric (kRec, kGain, "REC / GAIN", cx[3], top, ks, colW);
-            putConcentric (kLim, kLimRec, "LIMIT / REC", cx[4], top, ks, colW);
-        } else if (m == 1) {
-            putConcentric (vThr, vRatio, "THR / RATIO", cx[2], top, ks, colW);
-            putConcentric (vAtk, vRel, "ATK / REL ms", cx[3], top, ks, colW);
-            put (vMk, "MAKEUP", cx[4], top, ks, colW);
-        } else {
-            putConcentric (rThr, rRatio, "THR / RATIO", cx[2], top, ks, colW);
-            putConcentric (rAtk, rRel, "ATK / REL ms", cx[3], top, ks, colW);
-            put (rGain, "GAIN", cx[4], top, ks, colW);
-        }
-        put (drvK, "DRIVE", cx[5], top, ks, colW);
-        const int cBottom = top + ks + 30 + 4;
+        const int cBottom = top + kr + 4;
         rows.push_back ({ {}, { 10, y0, kW - 20, cBottom - y0 } });
 
-        const int gy = cBottom + 6 + gap;
-        Rectangle<int> gbox (10, gy, kW - 20, jmax (0, h - 10 - gap - gy)); rows.push_back ({ {}, gbox });
+        const int gy = cBottom + 6;
+        Rectangle<int> gbox (10, gy, kW - 20, jmax (0, h - 10 - gy)); rows.push_back ({ {}, gbox });
         gIn.setBounds (16, gy + 4, kSmallW, 22);
         gateTitle = { 16 + kSmallW + 6, gy + 4, 44, 22 };
         gOrder.setBounds (kW - 16 - 44, gy + 4, 44, 22);
         gateBar = { gateTitle.getRight() + 2, gy + 8, gOrder.getX() - 6 - gateTitle.getRight() - 2, 14 };
-        const int gt = gy + 30 + jmax (0, (gbox.getBottom() - gy - 30 - (ks + 30 + 4)) / 2);
-        putConcentric (gThr, gRange, "THR / RANGE", cx[0], gt, ks, colW);
-        putConcentric (gRel, gHyst, "REL / HYST", cx[1], gt, ks, colW);
-        gPad.setBounds (cx[2] - 28, gt + ks / 2 - 12, 56, 24);
-        gFast.setBounds (cx[3] - 28, gt + ks / 2 - 12, 56, 24);
+        const int gt = gy + 30, gk = jmax (40, gbox.getBottom() - 2 - gt);
+        const int dw = (kW - 24) * 27 / 100, bx = 12 + 2 * dw, bw = (kW - 12 - bx) / 2;   // the gate has room: bigger pairs
+        flexPlace (gThr, gRange, { 12, gt, dw, gk });
+        flexPlace (gRel, gHyst, { 12 + dw, gt, dw, gk });
+        gPad.setBounds (bx + bw / 2 - 28, gt + gk / 2 - 24, 56, 24);
+        gFast.setBounds (bx + bw + bw / 2 - 28, gt + gk / 2 - 24, 56, 24);
     }
 
+    // the top strip (above the VU, not on a control) drags the panel
+    void mouseMove (const MouseEvent& e) override { setMouseCursor (onStrip (e) ? MouseCursor::DraggingHandCursor : MouseCursor::NormalCursor); }
+    void mouseDown (const MouseEvent& e) override { dragging = onStrip (e); if (dragging && onDragStart) onDragStart (e); }
+    void mouseDrag (const MouseEvent& e) override { if (dragging && onDragMove) onDragMove (e); }
+    void mouseUp (const MouseEvent& e) override { if (dragging && onDragEnd) onDragEnd (e); dragging = false; }
+
 private:
+    bool onStrip (const MouseEvent& e) const { return e.y < 42; }
     void timerCallback() override
     {
-        meter.tick();
+        vu.tick();
         const String t = gateFirst && gateFirst() ? "PRE" : "POST";
         if (gOrder.getButtonText() != t) gOrder.setButtonText (t);
         repaint (gateBar.expanded (4));
@@ -1378,12 +1594,88 @@ private:
         set (ids::cIn, 1); set (ids::cDrive, 0);
         for (auto& v : pr.values) set (v.first, v.second);
     }
+
+    // ---- user presets: the compressor and gate settings, one file each in Documents / BD Plugins / 1081+ Presets
+    static const std::vector<const char*>& dynIds()
+    {
+        static const std::vector<const char*> v { ids::cModel, ids::cIn, ids::cDrive, ids::cMix, ids::cSc, ids::kThr, ids::kRatio, ids::kRec, ids::kGain,
+            ids::kFast, ids::kComp, ids::kLim, ids::kLimLvl, ids::kLimRec, ids::pThr, ids::pRatio, ids::pAtk, ids::pRel, ids::pMk, ids::pTone,
+            ids::rThr, ids::rPad, ids::rRatio, ids::rFast, ids::rAtk, ids::rRel, ids::rAuto, ids::rGain,
+            ids::gIn, ids::gThr, ids::gPad, ids::gRange, ids::gFast, ids::gRel, ids::gHyst };
+        return v;
+    }
+    static File userDir() { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("1081+ Presets"); }
+    Array<File> userFiles() const
+    {
+        auto f = userDir().findChildFiles (File::findFiles, false, "*.xml");
+        struct ByName { static int compareElements (const File& a, const File& b) { return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()); } } cmp;
+        f.sort (cmp);
+        return f;
+    }
+    enum { kSave = 1, kFactory = 100, kUser = 1000, kDelete = 2000 };
+    void buildPresetMenu()
+    {
+        presets.clear (dontSendNotification);
+        auto* m = presets.getRootMenu();
+        m->addItem (kSave, "Save preset...");
+        user = userFiles();
+        PopupMenu del;
+        for (int i = 0; i < user.size(); ++i) del.addItem (kDelete + i, user[i].getFileNameWithoutExtension());
+        m->addSubMenu ("Delete preset", del, ! user.isEmpty());
+        m->addSectionHeader ("USER");
+        if (user.isEmpty()) m->addItem (-1, "(none yet)", false);
+        for (int i = 0; i < user.size(); ++i) m->addItem (kUser + i, user[i].getFileNameWithoutExtension());
+        m->addSectionHeader ("FACTORY");
+        const auto& list = presetList();
+        for (int i = 0; i < (int) list.size(); ++i) m->addItem (kFactory + i, list[(size_t) i].name);
+    }
+    void presetChosen (int id)
+    {
+        if (id == kSave) { askName(); return; }
+        if (id >= kDelete && id - kDelete < user.size()) { user[id - kDelete].moveToTrash(); return; }
+        if (id >= kUser && id - kUser < user.size()) { loadUser (user[id - kUser]); return; }
+        if (id >= kFactory && id - kFactory < (int) presetList().size()) applyPreset (presetList()[(size_t) (id - kFactory)]);
+    }
+    void askName()
+    {
+        auto* w = new AlertWindow ("Save preset", "Name of the compressor / gate preset:", MessageBoxIconType::NoIcon, this);
+        w->addTextEditor ("name", {});
+        w->addButton ("Save", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        Component::SafePointer<DynPanel> safe (this);
+        w->enterModalState (true, ModalCallbackFunction::create ([safe, w] (int r) {
+            const auto name = File::createLegalFileName (w->getTextEditorContents ("name").trim());
+            if (r == 1 && safe != nullptr && name.isNotEmpty()) safe->saveUser (name);
+        }), true);
+    }
+    void saveUser (const String& name)
+    {
+        XmlElement x ("N1081DYN"); x.setAttribute ("name", name);
+        for (auto* id : dynIds()) if (auto* q = proc.apvts.getParameter (id)) {
+            auto* e = x.createNewChildElement ("P"); e->setAttribute ("id", id); e->setAttribute ("v", q->convertFrom0to1 (q->getValue()));
+        }
+        userDir().createDirectory();
+        x.writeTo (userDir().getChildFile (name + ".xml"));
+    }
+    void loadUser (const File& f)
+    {
+        auto x = XmlDocument::parse (f);
+        if (x == nullptr || ! x->hasTagName ("N1081DYN")) return;
+        for (auto* e : x->getChildWithTagNameIterator ("P"))
+            if (auto* q = proc.apvts.getParameter (e->getStringAttribute ("id"))) {
+                q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 ((float) e->getDoubleAttribute ("v"))); q->endChangeGesture();
+            }
+    }
     int model() const { return jlimit (0, 2, type.getSelectedItemIndex()); }
 
-    LedMeter meter;
-    ComboBox presets, type;
+    VuMeter vu;
+    TextButton vuKey[3];
+    PresetBox presets;
+    ComboBox type;
+    Array<File> user;
+    bool dragging = false;
     std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> typeAtt;
-    TextButton compIn, meterMode, kComp, kFast, kLimit, vTone, rFast, rAuto, rPad, gIn, gFast, gPad, gOrder;
+    TextButton compIn, kComp, kFast, kLimit, vTone, rFast, rAuto, rPad, gIn, gFast, gPad, gOrder;
     FineKnob mixK, scK, drvK, kThr, kRec, kLim, vThr, vAtk, vMk, rThr, rAtk, rGain, gThr, gRel;
     CentreKnob kRatio, kGain, kLimRec, vRatio, vRel, rRatio, rRel, gRange, gHyst;
     Rectangle<int> gateTitle, gateBar;
@@ -1396,16 +1688,17 @@ struct SwapButton : public Button
     SwapButton() : Button ("Swap") { setTooltip ("Swap: EQ and dynamics change places, and their order in the signal chain"); }
     void paintButton (Graphics& g, bool over, bool down) override
     {
+        // just the two arrows: no circle, no background
         auto r = getLocalBounds().toFloat().reduced (1.0f);
-        g.setColour (Colour (0xff1c2024).withAlpha (over ? 1.0f : 0.9f)); g.fillEllipse (r);
-        g.setColour (Colour (0xffece6d6).withAlpha (down ? 0.6f : 0.9f)); g.drawEllipse (r, 1.0f);
-        const auto c = r.getCentre(); const float w = r.getWidth() * 0.27f, h = r.getHeight() * 0.13f;
+        const auto c = r.getCentre(); const float w = r.getWidth() * 0.40f, h = r.getHeight() * 0.15f;
         Path p;
         p.startNewSubPath (c.x - w, c.y - h); p.lineTo (c.x + w, c.y - h);
-        p.startNewSubPath (c.x + w * 0.45f, c.y - h * 2.2f); p.lineTo (c.x + w, c.y - h); p.lineTo (c.x + w * 0.45f, c.y + h * 0.2f);
+        p.startNewSubPath (c.x + w * 0.5f, c.y - h * 2.1f); p.lineTo (c.x + w, c.y - h); p.lineTo (c.x + w * 0.5f, c.y + h * 0.1f);
         p.startNewSubPath (c.x + w, c.y + h); p.lineTo (c.x - w, c.y + h);
-        p.startNewSubPath (c.x - w * 0.45f, c.y - h * 0.2f); p.lineTo (c.x - w, c.y + h); p.lineTo (c.x - w * 0.45f, c.y + h * 2.2f);
-        g.strokePath (p, PathStrokeType (1.5f, PathStrokeType::curved, PathStrokeType::rounded));
+        p.startNewSubPath (c.x - w * 0.5f, c.y - h * 0.1f); p.lineTo (c.x - w, c.y + h); p.lineTo (c.x - w * 0.5f, c.y + h * 2.1f);
+        const PathStrokeType st (1.8f, PathStrokeType::curved, PathStrokeType::rounded);
+        g.setColour (Colours::black.withAlpha (0.5f)); { Path sh (p); sh.applyTransform (AffineTransform::translation (0, 1.0f)); g.strokePath (sh, st); }
+        g.setColour (col::legend.withAlpha (down ? 0.6f : over ? 1.0f : 0.85f)); g.strokePath (p, st);
     }
 };
 
@@ -1418,6 +1711,16 @@ public:
         eq.onMove  = [this] (int d) { if (proc.compOpen) placeDyn (d > 0); };     // EQ right -> dynamics left
         dyn.onMove = [this] (int d) { placeDyn (d < 0); };
         dyn.gateFirst = [this] { int o[3]; proc.currentOrder (o); return pos (o, ModGate) < pos (o, ModComp); };
+        // drag the dynamics panel by its top strip; dropped past the middle of the EQ it lands on the other side
+        dyn.onDragStart = [this] (const MouseEvent& e) { dragX0 = dyn.getX(); dragM0 = e.getScreenX(); dyn.toFront (false); swap.setVisible (false); };
+        dyn.onDragMove  = [this] (const MouseEvent& e) {
+            const int maxX = EqPanel::kW;
+            dyn.setTopLeftPosition (jlimit (0, maxX, dragX0 + (int) std::round ((e.getScreenX() - dragM0) / scale)), 0);
+        };
+        dyn.onDragEnd   = [this] (const MouseEvent&) {
+            const bool left = dyn.getX() + DynPanel::kW / 2 < (EqPanel::kW + DynPanel::kW) / 2;
+            placeDyn (left); resized();
+        };
         dyn.onGateOrder = [this] { int o[3]; proc.currentOrder (o); setOrder (pos (o, ModComp) < pos (o, ModEq), ! dyn.gateFirst()); };
         for (auto* b : { &zoomOut, &zoomIn, &zoomPct, &settings, &dynBtn }) {
             b->getProperties().set ("flat", true); b->setLookAndFeel (&lnf); addAndMakeVisible (*b);
@@ -1542,7 +1845,7 @@ private:
     TextButton zoomOut, zoomIn, zoomPct, settings, dynBtn;
     SwapButton swap;
     TooltipWindow tips { this, 700 };
-    float scale = 1.0f; bool ready = false; int lastOrder = -1, lastState = 0;
+    float scale = 1.0f; bool ready = false; int lastOrder = -1, lastState = 0, dragX0 = 0, dragM0 = 0;
 };
 
 AudioProcessorEditor* N1081Processor::createEditor() { return new N1081Editor (*this); }
