@@ -6,6 +6,7 @@
 #include "M12Factory.h"
 #include "M12Presets.h"
 #include <map>
+#include <set>
 
 //==============================================================================
 // output characters (the OUTPUT knob drives the stage; right-click picks the character)
@@ -22,7 +23,7 @@ struct BQ
     inline double process (double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
 };
 #ifndef M12_VOICE_LP
- #define M12_VOICE_LP 6500.0
+ #define M12_VOICE_LP 14000.0
 #endif
 
 // op-amp stages are linear until they come near the rails, then bend into them
@@ -35,7 +36,7 @@ inline double rail (double x, double r)
 struct OutStage
 {
     double fs = 48000; double lp[2] {}, lo[2] {}, hp[2] {}, hs[2] {}; m12dsp::Cap cap[2];
-    void prepare (double r) { fs = r; for (int c = 0; c < 2; ++c) { lp[c] = lo[c] = hp[c] = hs[c] = 0; cap[c].set (fs, m12dsp::CapStock); cap[c].reset(); } }
+    void prepare (double r) { fs = r; for (int c = 0; c < 2; ++c) { lp[c] = lo[c] = hp[c] = hs[c] = 0; cap[c].set (fs, m12dsp::CapBlackGate); cap[c].reset(); } }
     static double a (double f, double fs) { return 1.0 - std::exp (-2.0 * m12::kPi * f / fs); }
     inline float process (float xIn, int c, int type, double drive)
     {
@@ -71,7 +72,7 @@ struct OutStage
 class M12Processor : public AudioProcessor
 {
 public:
-    struct Entry { String category, name; m12::Patch patch; String extras; };
+    struct Entry { String category, name; m12::Patch patch; String extras; std::map<String, float> values; File file; int number = -1; };   // values: a saved M12 preset (every parameter)
 
     M12Processor() : AudioProcessor (BusesProperties().withOutput ("Output", AudioChannelSet::stereo(), true)),
                      apvts (*this, nullptr, "M12", makeLayout())
@@ -109,7 +110,7 @@ public:
         out.prepare (sr);
         masterSm.reset (sr, 0.05); driveSm.reset (sr, 0.05);
         chorus.prepare (sr); delay.prepare (sr); reverb.prepare (sr);
-        for (auto& c : busCap) { c.set (sr * osf, m12dsp::CapStock); c.reset(); }
+        for (auto& c : busCap) { c.set (sr * osf, m12dsp::CapBlackGate); c.reset(); }
         arpHeld.clear(); arpPhys = 0; arpPlaying.clear(); arpWasOn = false;
     }
     void releaseResources() override {}
@@ -208,7 +209,7 @@ public:
             m12::Patch pt; if (m12::decodePatch (p.sysex.data(), p.sysex.size(), pt)) library.push_back ({ String ("M12 ") + p.category, p.name, pt, p.extras });
         }
         auto bank = [this] (const unsigned char* d, size_t n, const String& cat) {
-            for (auto& pt : m12::decodeFile (d, n)) { String nm = String (pt.name).trim(); if (nm.isEmpty() || nm == "BLANK") continue; library.push_back ({ cat, nm, pt, {} }); }
+            int num = 0; for (auto& pt : m12::decodeFile (d, n)) { const int k = num++; String nm = String (pt.name).trim(); if (nm.isEmpty() || nm == "BLANK") continue; Entry e { cat, nm, pt, {} }; e.number = k; library.push_back (std::move (e)); }
         };
         bank (m12factory::kMatrix12, sizeof (m12factory::kMatrix12), "FACTORY MATRIX-12");
         bank (m12factory::kXpander, sizeof (m12factory::kXpander), "FACTORY XPANDER");
@@ -216,6 +217,41 @@ public:
             MemoryBlock mb; if (! f.loadFileAsData (mb)) continue;
             bank ((const unsigned char*) mb.getData(), mb.getSize(), "IMPORTED: " + f.getFileNameWithoutExtension());
         }
+        auto files = presetDir().findChildFiles (File::findFiles, false, "*.m12p");
+        files.sort();
+        for (auto& f : files) {
+            auto x = XmlDocument::parse (f); if (x == nullptr || ! x->hasTagName ("M12PRESET")) continue;
+            Entry e; e.category = "USER"; e.name = x->getStringAttribute ("name", f.getFileNameWithoutExtension()); e.file = f;
+            for (auto* c : x->getChildWithTagNameIterator ("P")) e.values[c->getStringAttribute ("id")] = (float) c->getDoubleAttribute ("v");
+            library.push_back (std::move (e));
+        }
+    }
+    static File presetDir() { auto d = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("M12").getChildFile ("Presets"); d.createDirectory(); return d; }
+    // settings of the studio, not of a sound: they stay as they are when a preset loads
+    static bool isSetupParam (const String& id) { return id == "quality" || id == "ctlrate" || id == "master" || id == "cclev2" || id == "ccped1" || id == "ccped2"; }
+    // SAVE: every parameter of the sound (voice, matrix, master, output, effects, arp, zones, voices) into a USER preset
+    bool savePreset (const String& nameIn)
+    {
+        const String name = nameIn.trim().toUpperCase().substring (0, 24); if (name.isEmpty()) return false;
+        XmlElement x ("M12PRESET"); x.setAttribute ("name", name); x.setAttribute ("version", 1);
+        for (auto* p : getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
+            const String id = rp->getParameterID(); if (isSetupParam (id)) continue;
+            auto* c = x.createNewChildElement ("P"); c->setAttribute ("id", id); c->setAttribute ("v", (double) rp->convertFrom0to1 (rp->getValue()));
+        }
+        const auto f = presetDir().getChildFile (File::createLegalFileName (name) + ".m12p");
+        if (! x.writeTo (f)) return false;
+        buildLibrary();
+        for (int i = 0; i < (int) library.size(); ++i) if (library[(size_t) i].file == f) { current = i; currentName = name; }
+        if (onLibraryChanged) onLibraryChanged();
+        return true;
+    }
+    bool deletePreset (int i)
+    {
+        if (i < 0 || i >= (int) library.size() || library[(size_t) i].file == File()) return false;
+        library[(size_t) i].file.deleteFile(); const String nm = currentName; buildLibrary();
+        current = -1; for (int k = 0; k < (int) library.size(); ++k) if (library[(size_t) k].name == nm && library[(size_t) k].category != "USER") current = k;
+        if (onLibraryChanged) onLibraryChanged();
+        return true;
     }
     // a .syx file: copied into the M12's folder so it stays in the library; returns how many patches it had
     int importFile (const File& f)
@@ -229,27 +265,29 @@ public:
         if (onLibraryChanged) onLibraryChanged();
         return (int) pts.size();
     }
+    // Loading a preset sets every parameter of the sound: what the preset does not store goes back to its default
+    // (zones, voices, effects, arp, output...), so nothing from the previous preset is left behind.
     void loadEntry (int i)
     {
         if (i < 0 || i >= (int) library.size()) return;
         const auto& e = library[(size_t) i];
-        setPatch (e.patch);
-        // M12 settings: effects, spread, output return to their defaults unless the preset sets them
+        if (! e.values.empty()) {                               // a saved M12 preset: all of it
+            for (auto* p : getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
+                const String id = rp->getParameterID(); if (isSetupParam (id)) continue;
+                auto it = e.values.find (id); setParam (id, it != e.values.end() ? it->second : defaultOf (id));
+            }
+            current = i; currentName = e.name; return;
+        }
+        std::set<String> patchIds; for (auto& f : fields()) patchIds.insert (f.id);
+        for (int s = 1; s <= m12::kSlots; ++s) for (auto* t : { "src", "amt", "q", "dst" }) patchIds.insert ("m" + String (s) + t);
         std::map<String, float> ex;
         for (auto& tok : StringArray::fromTokens (e.extras, " ", "")) { const int eq = tok.indexOfChar ('='); if (eq > 0) ex[tok.substring (0, eq)] = tok.substring (eq + 1).getFloatValue(); }
-        const bool zonesInPreset = ex.count ("zonepreset") > 0;
-        static const StringArray fxIds { "fxmodon", "fxmodtype", "chrate", "chdepth", "chdelay", "chmix", "flrate", "fldepth", "flmanual", "flfb", "flmix",
-                                         "dlon", "dlsync", "dlping", "dltime", "dldiv", "dlfb", "dltone", "dlmix", "rvon", "rvdecay", "rvsize", "rvpre", "rvdamp", "rvmix", "spread" };
-        for (auto& id : fxIds) setParam (id, ex.count (id) ? ex[id] : defaultOf (id));
-        if (zonesInPreset || zonesFromPreset) {                 // a rotate preset sets the zones; the next preset puts them back
-            for (auto* p : getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
-                const String id = rp->getParameterID();
-                if ((id.startsWithChar ('z') && id.length() > 2 && CharacterFunctions::isDigit (id[1])) || (id.startsWithChar ('v') && CharacterFunctions::isDigit (id[1])))
-                    setParam (id, ex.count (id) ? ex[id] : defaultOf (id));
-            }
-            zonesFromPreset = zonesInPreset;
+        for (auto* p : getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
+            const String id = rp->getParameterID();
+            if (isSetupParam (id) || patchIds.count (id)) continue;
+            setParam (id, ex.count (id) ? ex[id] : defaultOf (id));
         }
-        for (auto& kv : ex) if (kv.first != "zonepreset" && ! fxIds.contains (kv.first) && apvts.getParameter (kv.first) && ! zonesInPreset) setParam (kv.first, kv.second);
+        setPatch (e.patch);
         current = i; currentName = e.name;
     }
     void setPatch (const m12::Patch& pIn)
@@ -302,7 +340,7 @@ private:
         os->initProcessing ((size_t) jmax (1, maxBlock));
         glob.fs = fsHost * osf;
         for (auto& v : voices) { v.kill(); v.note = -1; v.zone = -1; v.flt.reset(); }
-        for (auto& c : busCap) { c.set (fsHost * osf, m12dsp::CapStock); c.reset(); }
+        for (auto& c : busCap) { c.set (fsHost * osf, m12dsp::CapBlackGate); c.reset(); }
         // the voice output's RC networks (the hardware's softer top), then a steep 19.5 kHz low-pass so nothing
         // between 20 and 24 kHz folds back when the 4x signal is brought down to the host rate
         for (int c = 0; c < 2; ++c) {

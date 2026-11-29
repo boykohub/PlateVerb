@@ -582,65 +582,145 @@ private:
 
 //==============================================================================
 // the preset browser: stays open beside the panel while you play; click a sound to load it
-class Browser : public Component, private ListBoxModel
+// The preset browser: banks on the left, the whole bank on the right as a grid of names (no scrolling).
+// Click a name to load it - the browser stays open; the header's < > step through presets.
+class Browser : public Component
 {
 public:
     std::function<void()> onClose, onImport;
     explicit Browser (M12Processor& p) : proc (p)
     {
-        addAndMakeVisible (list); list.setModel (this); list.setRowHeight (22);
-        list.setColour (ListBox::backgroundColourId, Colours::transparentBlack); list.setColour (ListBox::outlineColourId, Colours::transparentBlack);
         addAndMakeVisible (close); close.onClick = [this] { if (onClose) onClose(); };
         importKey.setButtonText ("IMPORT .SYX"); addAndMakeVisible (importKey); importKey.onClick = [this] { if (onImport) onImport(); };
+        saveKey.setButtonText ("SAVE"); addAndMakeVisible (saveKey); saveKey.onClick = [this] { askSave(); };
+        delKey.setButtonText ("DELETE"); addAndMakeVisible (delKey); delKey.onClick = [this] { askDelete(); };
+        pgPrev.setButtonText ("<"); pgNext.setButtonText (">");
+        for (auto* w : { &pgPrev, &pgNext }) addChildComponent (w);
+        pgPrev.onClick = [this] { page = std::max (0, page - 1); repaint(); updateKeys(); };
+        pgNext.onClick = [this] { page = std::min (pages() - 1, page + 1); repaint(); updateKeys(); };
         rebuild();
     }
     void rebuild()
     {
-        rows.clear(); String cat;
-        for (int i = 0; i < (int) proc.library.size(); ++i) {
-            if (proc.library[(size_t) i].category != cat) { cat = proc.library[(size_t) i].category; rows.push_back (-1 - (int) rows.size()); heads[(int) rows.size() - 1] = cat; }
-            rows.push_back (i);
-        }
-        list.updateContent(); repaint();
+        cats.clear();
+        for (auto& e : proc.library) if (! cats.contains (e.category)) cats.add (e.category);
+        if (! cats.contains ("USER")) cats.add ("USER");
+        selCat = jlimit (0, cats.size() - 1, selCat);
+        refill(); repaint(); updateKeys();
     }
-    void showCurrent() { for (int r = 0; r < (int) rows.size(); ++r) if (rows[(size_t) r] == proc.current) { list.scrollToEnsureRowIsOnscreen (r); break; } list.repaint(); }
+    void showCurrent()
+    {
+        if (proc.current >= 0 && proc.current < (int) proc.library.size()) {
+            const int c = cats.indexOf (proc.library[(size_t) proc.current].category);
+            if (c >= 0 && c != selCat) { selCat = c; refill(); }
+            const int k = items.indexOf (proc.current); if (k >= 0 && perPage() > 0) page = k / perPage();
+        }
+        repaint(); updateKeys();
+    }
     void paint (Graphics& g) override
     {
         const auto& L = Look::get();
         g.setColour (L.panel.brighter (0.05f)); g.fillRoundedRectangle (getLocalBounds().toFloat(), 8);
         g.setColour (L.dim.withAlpha (0.4f)); g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 8, 1.0f);
         g.setColour (L.text); g.setFont (uiFont (16.0f, 2)); g.drawText ("PRESETS", 16, 12, 200, 24, Justification::left);
+        // banks
+        g.setColour (L.section); g.fillRoundedRectangle (catArea().toFloat(), 6);
+        for (int c = 0; c < cats.size(); ++c) {
+            const auto r = catRect (c); const bool on = c == selCat, hv = c == hoverCat;
+            if (on) { g.setColour (L.lit.withAlpha (0.10f)); g.fillRoundedRectangle (r.toFloat().reduced (2, 1), 4); }
+            String t = cats[c]; if (t.startsWith ("IMPORTED: ")) t = t.substring (10);
+            const int n = count (cats[c]);
+            g.setColour (on ? L.lit : (hv ? L.text : L.text.withAlpha (0.75f))); g.setFont (uiFont (12.5f, on ? 2 : 1));
+            g.drawText (t, r.reduced (10, 0).withTrimmedRight (34), Justification::centredLeft, true);
+            g.setColour (L.dim); g.setFont (uiFont (11.0f, 1)); g.drawText (String (n), r.reduced (10, 0), Justification::centredRight, false);
+        }
+        // the bank
+        const auto ga = gridArea(); const int pp = perPage(), first = page * pp;
+        for (int k = first; k < std::min ((int) items.size(), first + pp); ++k) {
+            const auto r = cellRect (k - first); const int idx = items[k];
+            const bool cur = idx == proc.current, hv = k == hoverItem;
+            if (cur) { g.setColour (L.lit.withAlpha (0.13f)); g.fillRoundedRectangle (r.toFloat().reduced (2, 1), 4); }
+            else if (hv) { g.setColour (L.text.withAlpha (0.06f)); g.fillRoundedRectangle (r.toFloat().reduced (2, 1), 4); }
+            g.setColour (L.dim); g.setFont (uiFont (11.0f, 1)); const int num = proc.library[(size_t) idx].number; g.drawText (String (num >= 0 ? num : k).paddedLeft ('0', 2), r.withWidth (30).withTrimmedLeft (6), Justification::centredLeft, false);
+            g.setColour (cur ? L.lit : L.text); g.setFont (uiFont (13.0f, cur ? 2 : 1));
+            g.drawText (proc.library[(size_t) idx].name, r.withTrimmedLeft (34).withTrimmedRight (4), Justification::centredLeft, true);
+        }
+        if (items.isEmpty()) {
+            g.setColour (L.dim); g.setFont (uiFont (13.0f, 1));
+            g.drawText (cats[selCat] == "USER" ? "No saved presets yet. Press SAVE to store the current sound with all its settings." : "Empty", ga.withHeight (40), Justification::centred, true);
+        }
+        if (pages() > 1) { g.setColour (L.dim); g.setFont (uiFont (12.0f, 1)); g.drawText ("PAGE " + String (page + 1) + " / " + String (pages()), pgArea(), Justification::centred, false); }
     }
     void resized() override
     {
         close.setBounds (getWidth() - 40, 10, 28, 28);
-        importKey.setBounds (16, getHeight() - 34, 110, 24);
-        list.setBounds (8, 44, getWidth() - 16, getHeight() - 92);
+        const int y = getHeight() - 34;
+        int x = 16;
+        for (auto* w : { &saveKey, &delKey, &importKey }) { const int ww = (int) uiFont (12.0f, 2).getStringWidthFloat (w->getButtonText()) + 22; w->setBounds (x, y, ww, 24); x += ww + 8; }
+        const auto pa = pgArea(); pgPrev.setBounds (pa.getX() - 28, pa.getY(), 24, pa.getHeight()); pgNext.setBounds (pa.getRight() + 4, pa.getY(), 24, pa.getHeight());
+        page = jlimit (0, std::max (0, pages() - 1), page); updateKeys();
+    }
+    void mouseMove (const MouseEvent& e) override { setHover (e.getPosition()); }
+    void mouseExit (const MouseEvent&) override { hoverCat = hoverItem = -1; repaint(); }
+    void mouseDown (const MouseEvent& e) override
+    {
+        const auto pt = e.getPosition();
+        for (int c = 0; c < cats.size(); ++c) if (catRect (c).contains (pt)) { selCat = c; page = 0; refill(); repaint(); updateKeys(); return; }
+        const int k = itemAt (pt);
+        if (k >= 0) { proc.loadEntry (items[k]); repaint(); updateKeys(); }
     }
 private:
-    int getNumRows() override { return (int) rows.size(); }
-    void paintListBoxItem (int row, Graphics& g, int w, int h, bool) override
+    Rectangle<int> catArea() const { return { 12, 46, 210, getHeight() - 92 }; }
+    Rectangle<int> catRect (int c) const { return { 12, 50 + c * 26, 210, 26 }; }
+    Rectangle<int> gridArea() const { return { 234, 46, getWidth() - 246, getHeight() - 92 }; }
+    Rectangle<int> pgArea() const { return { getWidth() - 160, getHeight() - 34, 110, 24 }; }
+    int cols() const { return std::max (1, gridArea().getWidth() / 200); }
+    int rowsPer() const { return std::max (1, gridArea().getHeight() / 24); }
+    int perPage() const { return cols() * rowsPer(); }
+    int pages() const { return std::max (1, (items.size() + perPage() - 1) / perPage()); }
+    Rectangle<int> cellRect (int k) const    // column by column, like a printed patch list
     {
-        const auto& L = Look::get();
-        if (row < 0 || row >= (int) rows.size()) return;
-        const int r = rows[(size_t) row];
-        if (r < 0) {
-            g.setColour (L.section); g.fillRect (0, 2, w, h - 2);
-            g.setColour (L.dim); g.setFont (uiFont (11.0f, 2)); g.drawText (heads[row], 8, 0, w - 16, h, Justification::centredLeft);
-            return;
-        }
-        const bool cur = r == proc.current;
-        if (cur) { g.setColour (L.lit.withAlpha (0.12f)); g.fillRoundedRectangle (2.0f, 1.0f, (float) w - 4, (float) h - 2, 4); }
-        g.setColour (cur ? L.lit : L.text); g.setFont (uiFont (13.0f, cur ? 2 : 1));
-        g.drawText (proc.library[(size_t) r].name, 16, 0, w - 24, h, Justification::centredLeft);
+        const auto ga = gridArea(); const int rp = rowsPer(), cw = ga.getWidth() / cols();
+        return { ga.getX() + (k / rp) * cw, ga.getY() + (k % rp) * 24, cw, 24 };
     }
-    void listBoxItemClicked (int row, const MouseEvent&) override
+    int itemAt (Point<int> pt) const
     {
-        if (row < 0 || row >= (int) rows.size() || rows[(size_t) row] < 0) return;
-        proc.loadEntry (rows[(size_t) row]); list.repaint();
+        const int pp = perPage(), first = page * pp;
+        for (int k = first; k < std::min ((int) items.size(), first + pp); ++k) if (cellRect (k - first).contains (pt)) return k;
+        return -1;
     }
-    M12Processor& proc; ListBox list; CloseX close; Word importKey;
-    std::vector<int> rows; std::map<int, String> heads;
+    void setHover (Point<int> pt)
+    {
+        int hc = -1; for (int c = 0; c < cats.size(); ++c) if (catRect (c).contains (pt)) hc = c;
+        const int hi = itemAt (pt);
+        if (hc != hoverCat || hi != hoverItem) { hoverCat = hc; hoverItem = hi; repaint(); }
+    }
+    int count (const String& cat) const { int n = 0; for (auto& e : proc.library) if (e.category == cat) ++n; return n; }
+    void refill() { items.clear(); for (int i = 0; i < (int) proc.library.size(); ++i) if (proc.library[(size_t) i].category == cats[selCat]) items.add (i); }
+    void updateKeys()
+    {
+        const bool multi = pages() > 1; pgPrev.setVisible (multi); pgNext.setVisible (multi);
+        delKey.setEnabled (proc.current >= 0 && proc.current < (int) proc.library.size() && proc.library[(size_t) proc.current].category == "USER");
+        delKey.setAlpha (delKey.isEnabled() ? 1.0f : 0.35f);
+    }
+    void askSave()
+    {
+        auto* w = new AlertWindow ("SAVE PRESET", "The sound is saved with all its settings: voice, matrix, master, output, effects, arpeggiator, zones and voices.", MessageBoxIconType::NoIcon, this);
+        w->addTextEditor ("name", proc.currentName.isEmpty() ? String ("NEW SOUND") : proc.currentName, "NAME");
+        w->addButton ("SAVE", 1, KeyPress (KeyPress::returnKey)); w->addButton ("CANCEL", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([this, w] (int r) {
+            if (r == 1) { proc.savePreset (w->getTextEditorContents ("name")); rebuild(); selCat = cats.indexOf ("USER"); refill(); showCurrent(); }
+        }), true);
+    }
+    void askDelete()
+    {
+        const int i = proc.current; if (i < 0 || i >= (int) proc.library.size() || proc.library[(size_t) i].category != "USER") return;
+        auto* w = new AlertWindow ("DELETE PRESET", "Delete " + proc.library[(size_t) i].name + "?", MessageBoxIconType::NoIcon, this);
+        w->addButton ("DELETE", 1); w->addButton ("CANCEL", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([this, i] (int r) { if (r == 1) { proc.deletePreset (i); rebuild(); } }), true);
+    }
+    M12Processor& proc; CloseX close; Word importKey, saveKey, delKey, pgPrev, pgNext;
+    StringArray cats; Array<int> items; int selCat = 0, page = 0, hoverCat = -1, hoverItem = -1;
 };
 
 //==============================================================================
@@ -966,7 +1046,7 @@ private:
         equalise ({ &chRate, &chDepth, &chDelay, &chMix, &flRate, &flDepth, &flManual, &flFb, &flMix, &dlTime, &dlDiv, &dlFb, &dlTone, &dlMix, &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix });
         Page* pages[4] = { &zonesPage, &matrixPage, &masterPage, &arpPage };
         for (auto* pg : pages) pg->setBounds (0, 0, kW, kH);
-        browser.setBounds (kW - 360, 50, 350, kH - 60);
+        browser.setBounds (10, 50, kW - 20, kH - 60);
         updateVisibility();
         content.repaint();
     }

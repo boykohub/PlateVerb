@@ -151,6 +151,18 @@ inline std::vector<Patch> decodeFile (const uint8_t* d, size_t n)
 
 // ------------------------------------------------------------------ value tables (0..63 front-panel values)
 inline double envTime (double v) { v = std::clamp (v, 0.0, 63.0); return v <= 0.0 ? 0.0005 : 0.002 * std::exp (v * 0.13); }   // 2 ms ... 7 s
+#ifndef M12_PRE_LP
+ #define M12_PRE_LP 32000.0
+#endif
+#ifndef M12_DRIFT
+ #define M12_DRIFT 0.05
+#endif
+#ifndef M12_NOISE
+ #define M12_NOISE 2e-5
+#endif
+#ifndef M12_VCF_KREF
+ #define M12_VCF_KREF 30.0
+#endif
 #ifndef M12_VCF_TRACK
  #define M12_VCF_TRACK 1.0
 #endif
@@ -215,10 +227,11 @@ struct Voice
     float S[27] {};
     // smoothed analog control values (after the RC network)
     double cP1 = 60, cP2 = 60, cPw1 = .5, cPw2 = .5, cV1 = 1, cV2 = 1, cF = 60, cR = 0, cA1 = 1, cA2 = 0, cFm = 0;
+    double mid[11] {};   // first RC stage of the two-stage control smoothing
     double tP1 = 60, tP2 = 60, tPw1 = .5, tPw2 = .5, tV1 = 1, tV2 = 1, tF = 60, tR = 0, tA1 = 1, tA2 = 0, tFm = 0;
     // audio state
-    m12dsp::Osc o1, o2; Cem3372 flt; Rng rng; double capS = 0, vcaState = 0, inCap = 0;
-    double drift[2] {}, driftT[2] {}, offs[3] {}; int driftCount = 0;
+    m12dsp::Osc o1, o2; Cem3372 flt; Rng rng; double capS = 0, vcaState = 0, inCap = 0, pre1 = 0, pre2 = 0, preA = 0.5;
+    double drift[2] {}, driftT[2] {}, driftM[2] {}, offs[3] {}, driftClock = 0; int driftCount = 0;
     int inner = 0; double dt1 = 0, dt2 = 0, dInc1 = 0, dInc2 = 0, G = .1, GInc = 0, ig = .9, igInc = 0, id = 1, idInc = 0, k = 0;
     double pw1 = .5, pw2 = .5, v1 = 1, v2 = 1, a = 0, aInc = 0, fmd = 0;
     float gL = 0, gR = 0;
@@ -389,20 +402,18 @@ struct Voice
         for (int o = 0; o < 2; ++o) {
             const auto& vp = p.vco[o];
             const double semi = 24.0 + vp.freq + D[o * 3] + vp.detune / 31.0 * 0.5 + track (vp.mod, 36.0) + transpose + detune * 0.01
-                              + 0.012 * offs[o] + 0.05 * drift[o];
+                              + 0.012 * offs[o];
             const double pw = std::clamp (vp.pw + D[o * 3 + 1], 0.0, 63.0);
             const double vol = std::clamp (vp.vol + D[o * 3 + 2], 0.0, 63.0) / 63.0;
             (o == 0 ? tP1 : tP2) = semi; (o == 0 ? tPw1 : tPw2) = std::clamp (1.0 - pw / 63.0, 0.02, 0.98); (o == 0 ? tV1 : tV2) = vol;
         }
-        tF = 12.0 + std::clamp (p.vcfFreq + D[6] + track (p.vcfMod, 0.0, M12_VCF_TRACK), -24.0, 140.0);  // VCF FREQ: one semitone per step, 0 = C0 (16 Hz) before tracking
+        tF = 12.0 + std::clamp (p.vcfFreq + D[6] + track (p.vcfMod, M12_VCF_KREF, M12_VCF_TRACK), -24.0, 140.0);  // VCF FREQ: one semitone per step, 0 = C0 (16 Hz) before tracking
         tR = std::clamp (p.vcfRes + D[7], 0.0, 63.0) / 63.0;
         tA1 = std::clamp (p.vca1 + D[8], 0.0, 63.0) / 63.0;
         tA2 = std::clamp (p.vca2 + D[9], 0.0, 63.0) / 63.0;
         tFm = std::clamp (p.fmAmp + D[45], 0.0, 63.0) / 63.0;
         mix = networkMix (p.vcfMode);
         // analog drift
-        if ((driftCount -= 1) <= 0) { driftCount = 5; for (int i = 0; i < 2; ++i) driftT[i] = rng.next(); }
-        for (int i = 0; i < 2; ++i) drift[i] += (driftT[i] - drift[i]) * 0.02;
         // the voice is silent when every envelope that can open VCA 2 has finished and the VCAs are closed
         const double level = tA1 * tA2;
         bool anyEnv = false; for (auto& e : env) if (e.st != 0) anyEnv = true;
@@ -421,20 +432,32 @@ struct Voice
         const bool fmVco = p.fmDest == 0;
         const double ctlDt = g.ctlPeriod;
         const double vcaDrive = g.vcaType == 1 ? 0.9 : 0.4;
-        capIn = 1.0 - std::exp (-2.0 * kPi * 12.0 / g.fs); capOut = 1.0 - std::exp (-2.0 * kPi * 8.0 / g.fs);
+        preA = 1.0 - std::exp (-2.0 * kPi * std::min ((double) M12_PRE_LP, 0.45 * g.fs) / g.fs); capIn = 1.0 - std::exp (-2.0 * kPi * 12.0 / g.fs); capOut = 1.0 - std::exp (-2.0 * kPi * 8.0 / g.fs);
         for (int i = 0; i < n; ++i) {
             // the voice processor: a new set of values every ctlPeriod
             ctlClock += 1.0 / g.fs;
-            if (ctlClock >= ctlDt) { ctlClock = 0; control (p, c, g, ctlDt); if (first) { cP1 = tP1; cP2 = tP2; cPw1 = tPw1; cPw2 = tPw2; cV1 = tV1; cV2 = tV2; cF = tF; cR = tR; cA1 = tA1; cA2 = tA2; cFm = tFm; } }
+            if (ctlClock >= ctlDt) { ctlClock = 0; control (p, c, g, ctlDt); if (first) { cP1 = tP1; cP2 = tP2; cPw1 = tPw1; cPw2 = tPw2; cV1 = tV1; cV2 = tV2; cF = tF; cR = tR; cA1 = tA1; cA2 = tA2; cFm = tFm; const double v0[11] { cP1, cP2, cPw1, cPw2, cV1, cV2, cF, cR, cA1, cA2, cFm }; for (int q = 0; q < 11; ++q) mid[q] = v0[q]; } }
             // RC smoothing and the exponential converters, every 16 samples
             if (inner <= 0) {
                 inner = 16;
-                const double a = 1.0 - std::exp (-16.0 / (g.fs * g.rcTau));
-                auto sm = [a] (double& cur, double tgt) { cur += (tgt - cur) * a; };
+                // two RC stages: the 10 ms steps of the voice processor are smoothed enough that they leave no
+                // 100 Hz sidebands (a faint buzz on high notes) while the timing stays the hardware's
+                const double a = 1.0 - std::exp (-16.0 / (g.fs * g.rcTau * 0.6));
+                int si = 0;
+                auto sm = [a, &si, this] (double& cur, double tgt) { double& m = mid[si++]; m += (tgt - m) * a; cur += (m - cur) * a; };
                 sm (cP1, tP1); sm (cP2, tP2); sm (cPw1, tPw1); sm (cPw2, tPw2); sm (cV1, tV1); sm (cV2, tV2);
                 sm (cF, tF); sm (cR, tR); sm (cA1, tA1); sm (cA2, tA2); sm (cFm, tFm);
-                const double d1 = std::min (0.45, 440.0 * std::exp2 ((cP1 - 69.0) / 12.0) / g.fs);
-                const double d2 = std::min (0.45, 440.0 * std::exp2 ((cP2 - 69.0) / 12.0) / g.fs);
+                // slow, smooth thermal wander of each VCO (two RC stages, ~0.25 Hz). Run here, every 16 samples, and not
+                // with the 10 ms voice-processor steps, so it leaves no 100 Hz sidebands (a faint buzz on high notes)
+                {
+                    const double dtw = 16.0 / g.fs;
+                    driftClock -= dtw;
+                    if (driftClock <= 0) { driftClock = 0.35 + 0.3 * (0.5 + 0.5 * rng.next()); for (int q = 0; q < 2; ++q) driftT[q] = rng.next(); }
+                    const double ka = 1.0 - std::exp (-dtw / 0.6);
+                    for (int q = 0; q < 2; ++q) { driftM[q] += (driftT[q] - driftM[q]) * ka; drift[q] += (driftM[q] - drift[q]) * ka; }
+                }
+                const double d1 = std::min (0.45, 440.0 * std::exp2 ((cP1 + M12_DRIFT * drift[0] - 69.0) / 12.0) / g.fs);
+                const double d2 = std::min (0.45, 440.0 * std::exp2 ((cP2 + M12_DRIFT * drift[1] - 69.0) / 12.0) / g.fs);
                 // CEM3372: the cutoff moves down a little as resonance rises (the manual's re-tune after calibration)
                 const double fc = std::clamp (440.0 * std::exp2 ((cF - 69.0) / 12.0) * (1.0 - 0.05 * cR), 8.0, g.fs * 0.45);
                 const double gT = std::tan (kPi * fc / g.fs);
@@ -454,13 +477,14 @@ struct Voice
             if (primeCap) {
                 primeCap = false;
                 auto dc = [] (int w, double pw) { return (w & m12dsp::WPulse) ? m12dsp::Osc::kPul * (2.0 * pw - 1.0) : 0.0; };
-                inCap = (v1 * (sw1 ? dc (sw1, pw1) : 0.0) + v2 * (noise2 ? 0.0 : dc (sw2, pw2))) * 0.55;
+                inCap = (v1 * (sw1 ? dc (sw1, pw1) : 0.0) + v2 * (noise2 ? 0.0 : dc (sw2, pw2))) * 0.55; pre1 = pre2 = inCap;
                 const int pre = (int) (0.025 * g.fs);
                 for (int j = 0; j < pre; ++j) {
                     const float q1 = sw1 ? o1.tick (dt1, pw1, sw1, -1.0) : (o1.tick (dt1, pw1, m12dsp::WSaw, -1.0), 0.0f);
                     const float q2 = noise2 ? (o2.tick (dt2, pw2, m12dsp::WSaw, -1.0), rng.next()) : (sw2 ? o2.tick (dt2, pw2, sw2, sync ? o1.wrapFrac : -1.0)
                                                                                                       : (o2.tick (dt2, pw2, m12dsp::WSaw, sync ? o1.wrapFrac : -1.0), 0.0f));
                     double xq = (v1 * q1 + v2 * q2) * 0.55;
+                    pre1 += (xq - pre1) * preA; pre2 += (pre1 - pre2) * preA; xq = pre2;
                     inCap += (xq - inCap) * capIn; xq -= inCap;
                     flt.process ((float) xq, (float) G, (float) ig, (float) k, (float) id, mix);
                 }
@@ -474,9 +498,12 @@ struct Voice
             const float s2 = noise2 ? (o2.tick (dt2, pw2, m12dsp::WSaw, -1.0), rng.next()) : (sw2 ? o2.tick (dt2, pw2, sw2, sync ? o1.wrapFrac : -1.0)
                                                                                               : (o2.tick (dt2, pw2, m12dsp::WSaw, sync ? o1.wrapFrac : -1.0), 0.0f));
             // CEM3372 two-channel mixer into the filter
-            double x = (v1 * s1 + v2 * s2) * 0.55 + 2e-4 * rng.next();      // + the circuit's noise floor (lets a resonant filter start)
+            double x = (v1 * s1 + v2 * s2) * 0.55 + M12_NOISE * rng.next();      // + the circuit's noise floor (lets a resonant filter start)
             // the coupling capacitor into the CEM3372: a pulse wave's DC (narrow widths) never reaches the VCA, so the
             // envelopes cannot turn it into a sub-bass thump; the bass stays clean and round
+            // the CEM3374 outputs and the mixer have a finite bandwidth: nothing ultrasonic reaches the CEM3372's input
+            // stage, so its soft limiting has nothing up there to fold back into the audio band (a high, glassy buzz)
+            pre1 += (x - pre1) * preA; pre2 += (pre1 - pre2) * preA; x = pre2;
             inCap += (x - inCap) * capIn; x -= inCap;
             double Gm = G, igm = ig, idm = id;
             if (! fmVco && fmd > 0) {                       // FM into the VCF's exponential frequency input
