@@ -1,0 +1,21 @@
+name: Build M12
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'M12/**'
+      - 'Source/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/build-M12.yml'
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -A x64
+      - run: cmake --build build --config Release --target M12_VST3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: M12-VST3
+          path: build/M12_artefacts/Release/VST3

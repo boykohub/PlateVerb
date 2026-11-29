@@ -100,3 +100,25 @@ target_compile_definitions(OBM8 PUBLIC
 target_link_libraries(OBM8
   PRIVATE juce::juce_audio_processors juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)
+
+# ---------------------------------------------------------------- M12 (Oberheim Matrix-12 / Xpander voice)
+juce_add_plugin(M12
+  COMPANY_NAME "Boyko"
+  PLUGIN_MANUFACTURER_CODE Boyk
+  PLUGIN_CODE Mx12
+  FORMATS VST3
+  IS_SYNTH TRUE
+  NEEDS_MIDI_INPUT TRUE
+  NEEDS_MIDI_OUTPUT FALSE
+  IS_MIDI_EFFECT FALSE
+  VST3_CATEGORIES Instrument Synth
+  PRODUCT_NAME "M12")
+
+target_sources(M12 PRIVATE M12/Source/M12Plugin.cpp)
+target_include_directories(M12 PRIVATE Source M12/Source)
+target_compile_features(M12 PRIVATE cxx_std_17)
+target_compile_definitions(M12 PUBLIC
+  JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_link_libraries(M12
+  PRIVATE juce::juce_audio_processors juce::juce_dsp
+  PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)
