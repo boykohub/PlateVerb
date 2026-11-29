@@ -1,346 +1,9 @@
-// OBM-8: 8-voice multi-timbral analog synth. Minimoog controls, Oberheim Matrix-12 oscillators and 15-mode filter,
-// six Matrix-12 zones (MIDI channel, key range, Rotate / Reassign / Reset / Unison assignment), free pan per voice.
-#include <juce_audio_processors/juce_audio_processors.h>
-#include <juce_dsp/juce_dsp.h>
-#include "OBEngine.h"
+// OBM-8: 12-voice analog synth. Minimoog controls, Oberheim Matrix-12 oscillators, 15-mode filter and circuits,
+// six MIDI zones (channel, keys, transpose, Rotate / Reassign / Reset / Unison), modulation matrix, arpeggiator,
+// chorus / flanger, delay and reverb. Pages for the zones, the matrix and the arpeggiator open over the panel.
+#include "OBProcessor.h"
 #include "FlexFonts.h"
-
-using namespace juce;
-
-//==============================================================================
-// parameters
-static String zp (int z, const char* id) { return "z" + String (z + 1) + "." + id; }
-static String vp (int v, const char* id) { return "v" + String (v + 1) + "." + id; }
-static String noteName (int n) { static const char* nn[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" }; return String (nn[n % 12]) + String (n / 12 - 1); }
-static String secs (float v) { return v < 1.0f ? String (v * 1000.0f, 0) + " ms" : String (v, 2) + " s"; }
-
-static AudioProcessorValueTreeState::ParameterLayout makeLayout()
-{
-    AudioProcessorValueTreeState::ParameterLayout l;
-    auto flt = [&] (const String& id, const String& name, NormalisableRange<float> r, float def, std::function<String (float)> txt) {
-        l.add (std::make_unique<AudioParameterFloat> (ParameterID { id, 1 }, name, r, def,
-                   AudioParameterFloatAttributes().withStringFromValueFunction ([txt] (float v, int) { return txt (v); })));
-    };
-    auto bln = [&] (const String& id, const String& name, bool def) { l.add (std::make_unique<AudioParameterBool> (ParameterID { id, 1 }, name, def)); };
-    auto chc = [&] (const String& id, const String& name, StringArray items, int def) { l.add (std::make_unique<AudioParameterChoice> (ParameterID { id, 1 }, name, items, def)); };
-    auto skew = [] (float lo, float hi, float centre) { NormalisableRange<float> r (lo, hi, 0.f); r.setSkewForCentre (centre); return r; };
-    auto ten = [] (float v) { return String (v, 1); };
-    auto pct = [] (float v) { return String ((int) std::round (v)) + " %"; };
-    auto semis = [] (float v) { return (v > 0.005f ? "+" : "") + String (v, 2) + " st"; };
-
-    for (int z = 0; z < obm::kZones; ++z) {
-        const String Z = "Z" + String (z + 1) + " ";
-        for (int o = 0; o < 3; ++o) {
-            const String O = "osc" + String (o + 1), N = Z + "Osc " + String (o + 1) + " ";
-            chc (zp (z, (O + "rng").toRawUTF8()), N + "Range", { "32'", "16'", "8'", "4'", "2'" }, o == 2 ? 1 : 2);
-            if (o == 0) flt (zp (z, "osc1tune"), N + "Tune", NormalisableRange<float> (-1.f, 1.f), 0.f, semis);
-            else        flt (zp (z, (O + "tune").toRawUTF8()), N + "Frequency", NormalisableRange<float> (-7.f, 7.f), o == 1 ? 0.08f : 0.f, semis);
-            bln (zp (z, (O + "saw").toRawUTF8()), N + "Saw", o < 2);
-            bln (zp (z, (O + "tri").toRawUTF8()), N + "Triangle", o == 2);
-            bln (zp (z, (O + "pul").toRawUTF8()), N + "Pulse", false);
-            flt (zp (z, (O + "pw").toRawUTF8()), N + "Pulse Width", NormalisableRange<float> (5.f, 95.f), 50.f, pct);
-            flt (zp (z, (O + "lvl").toRawUTF8()), N + "Level", NormalisableRange<float> (0.f, 10.f), o < 2 ? 7.f : 0.f, ten);
-        }
-        bln (zp (z, "sync"), Z + "Osc 2 Sync", false);
-        bln (zp (z, "o3kb"), Z + "Osc 3 Keyboard Control", true);
-        bln (zp (z, "o3lo"), Z + "Osc 3 Lo", false);
-        flt (zp (z, "noise"), Z + "Noise", NormalisableRange<float> (0.f, 10.f), 0.f, ten);
-        bln (zp (z, "pink"), Z + "Pink Noise", false);
-        StringArray modes; for (int m = 0; m < obm::kModes; ++m) modes.add (obm::modeName (m));
-        chc (zp (z, "mode"), Z + "Filter Mode", modes, 2);
-        flt (zp (z, "cut"), Z + "Cutoff", skew (20.f, 20000.f, 800.f), 2400.f, [] (float v) { return v >= 1000 ? String (v / 1000.f, 2) + " kHz" : String ((int) v) + " Hz"; });
-        flt (zp (z, "emph"), Z + "Emphasis", NormalisableRange<float> (0.f, 10.f), 1.f, ten);
-        flt (zp (z, "contour"), Z + "Contour Amount", NormalisableRange<float> (0.f, 10.f), 3.f, ten);
-        flt (zp (z, "ktrk"), Z + "Keyboard Tracking", NormalisableRange<float> (0.f, 100.f), 50.f, pct);
-        const char* fe[4] = { "fa", "fd", "fs", "fr" }; const char* ae[4] = { "aa", "ad", "as", "ar" };
-        const char* en[4] = { "Attack", "Decay", "Sustain", "Release" };
-        const float fdef[4] = { 0.4f, 1.5f, 6.f, 0.9f }, adef[4] = { 0.35f, 1.0f, 9.f, 1.2f };
-        for (int i = 0; i < 4; ++i) {
-            if (i == 2) { flt (zp (z, fe[i]), Z + "Filter Sustain", NormalisableRange<float> (0.f, 10.f), fdef[i], ten);
-                          flt (zp (z, ae[i]), Z + "Loudness Sustain", NormalisableRange<float> (0.f, 10.f), adef[i], ten); }
-            else { flt (zp (z, fe[i]), Z + "Filter " + en[i], skew (0.001f, 10.f, 0.4f), fdef[i], secs);
-                   flt (zp (z, ae[i]), Z + "Loudness " + en[i], skew (0.001f, 10.f, 0.4f), adef[i], secs); }
-        }
-        flt (zp (z, "glide"), Z + "Glide", skew (0.f, 10.f, 0.5f), 0.f, secs);
-        bln (zp (z, "glon"), Z + "Glide On", false);
-        flt (zp (z, "modmix"), Z + "Modulation Mix", NormalisableRange<float> (0.f, 10.f), 0.f, ten);
-        flt (zp (z, "modamt"), Z + "Modulation Amount", NormalisableRange<float> (0.f, 10.f), 0.f, ten);
-        bln (zp (z, "oscmod"), Z + "Oscillator Modulation", false);
-        bln (zp (z, "filtmod"), Z + "Filter Modulation", false);
-        flt (zp (z, "vel"), Z + "Velocity", NormalisableRange<float> (0.f, 100.f), 30.f, pct);
-        flt (zp (z, "vol"), Z + "Volume", NormalisableRange<float> (0.f, 10.f), 8.f, ten);
-        flt (zp (z, "bend"), Z + "Bend Range", NormalisableRange<float> (1.f, 12.f, 1.f), 2.f, [] (float v) { return String ((int) v) + " st"; });
-        flt (zp (z, "drift"), Z + "Analog Drift", NormalisableRange<float> (0.f, 100.f), 35.f, pct);
-        // the zone itself
-        bln (zp (z, "on"), Z + "On", z == 0);
-        StringArray ch { "OMNI" }; for (int c = 1; c <= 16; ++c) ch.add (String (c));
-        chc (zp (z, "ch"), Z + "MIDI Channel", ch, 0);
-        l.add (std::make_unique<AudioParameterInt> (ParameterID { zp (z, "lo"), 1 }, Z + "Low Key", 0, 127, 0, AudioParameterIntAttributes().withStringFromValueFunction ([] (int v, int) { return noteName (v); })));
-        l.add (std::make_unique<AudioParameterInt> (ParameterID { zp (z, "hi"), 1 }, Z + "High Key", 0, 127, 127, AudioParameterIntAttributes().withStringFromValueFunction ([] (int v, int) { return noteName (v); })));
-        StringArray as; for (int a = 0; a < obm::kNumAssign; ++a) as.add (obm::assignName (a));
-        chc (zp (z, "assign"), Z + "Voice Assign", as, 0);
-    }
-    for (int v = 0; v < obm::kVoices; ++v) {
-        StringArray zs; for (int z = 1; z <= obm::kZones; ++z) zs.add ("ZONE " + String (z));
-        chc (vp (v, "zone"), "Voice " + String (v + 1) + " Zone", zs, 0);
-        flt (vp (v, "pan"), "Voice " + String (v + 1) + " Pan", NormalisableRange<float> (-100.f, 100.f), 0.f,
-             [] (float x) { return std::abs (x) < 0.5f ? String ("C") : (x < 0 ? "L" : "R") + String ((int) std::round (std::abs (x))); });
-    }
-    flt ("master", "Master Volume", NormalisableRange<float> (-24.f, 6.f), 0.f, [] (float v) { return String (v, 1) + " dB"; });
-    return l;
-}
-
-//==============================================================================
-// factory sounds: loaded into the zone being edited
-struct FactoryPreset { const char* name; std::vector<std::pair<const char*, float>> v; };
-static const std::vector<FactoryPreset>& factory()
-{
-    static const std::vector<FactoryPreset> p = {
-        { "Matrix Strings", { { "osc1saw", 1 }, { "osc1tri", 0 }, { "osc1pul", 0 }, { "osc2saw", 1 }, { "osc2tri", 0 }, { "osc2pul", 0 }, { "osc2tune", 0.08f },
-                              { "osc1lvl", 7 }, { "osc2lvl", 7 }, { "osc3lvl", 0 }, { "osc3rng", 3 }, { "osc3tune", 0 }, { "osc3saw", 0 }, { "osc3tri", 1 }, { "o3kb", 0 }, { "o3lo", 1 },
-                              { "mode", 2 }, { "cut", 2400 }, { "emph", 1 }, { "contour", 3 }, { "ktrk", 50 }, { "fa", 0.4f }, { "fd", 1.5f }, { "fs", 6 }, { "fr", 0.9f },
-                              { "aa", 0.35f }, { "ad", 1 }, { "as", 9 }, { "ar", 1.2f }, { "oscmod", 1 }, { "modamt", 0.25f }, { "modmix", 0 }, { "vel", 30 }, { "drift", 40 }, { "noise", 0 } } },
-        { "Slow Strings",   { { "osc1saw", 1 }, { "osc1tri", 0 }, { "osc1pul", 0 }, { "osc2saw", 1 }, { "osc2tri", 0 }, { "osc2pul", 1 }, { "osc2pw", 30 }, { "osc2tune", -0.1f },
-                              { "osc1lvl", 7 }, { "osc2lvl", 6 }, { "osc3lvl", 0 }, { "osc3rng", 3 }, { "osc3tri", 1 }, { "osc3saw", 0 }, { "o3kb", 0 }, { "o3lo", 1 },
-                              { "mode", 0 }, { "cut", 1800 }, { "emph", 0.5f }, { "contour", 2.5f }, { "ktrk", 60 }, { "fa", 1.4f }, { "fd", 2.5f }, { "fs", 6 }, { "fr", 2 },
-                              { "aa", 1.2f }, { "ad", 2 }, { "as", 10 }, { "ar", 2.2f }, { "oscmod", 1 }, { "modamt", 0.2f }, { "vel", 20 }, { "drift", 45 }, { "noise", 0 } } },
-        { "Warm Pad",       { { "osc1saw", 1 }, { "osc1tri", 0 }, { "osc1pul", 0 }, { "osc2saw", 0 }, { "osc2tri", 0 }, { "osc2pul", 1 }, { "osc2pw", 35 }, { "osc2tune", 0.1f },
-                              { "osc1lvl", 7 }, { "osc2lvl", 6 }, { "osc3lvl", 3 }, { "osc3rng", 1 }, { "osc3tune", -0.05f }, { "osc3saw", 1 }, { "osc3tri", 0 }, { "o3kb", 1 }, { "o3lo", 0 },
-                              { "mode", 0 }, { "cut", 900 }, { "emph", 2 }, { "contour", 4 }, { "ktrk", 40 }, { "fa", 1.5f }, { "fd", 3 }, { "fs", 4 }, { "fr", 2.5f },
-                              { "aa", 0.8f }, { "ad", 2 }, { "as", 10 }, { "ar", 2.5f }, { "oscmod", 0 }, { "modamt", 0 }, { "vel", 35 }, { "drift", 40 }, { "noise", 0 } } },
-        { "Glass Pad",      { { "osc1saw", 0 }, { "osc1tri", 1 }, { "osc1pul", 1 }, { "osc1pw", 20 }, { "osc2saw", 0 }, { "osc2tri", 1 }, { "osc2pul", 0 }, { "osc2tune", 12.0f - 7.0f },
-                              { "osc2rng", 3 }, { "osc1lvl", 9 }, { "osc2lvl", 6 }, { "osc3lvl", 0 }, { "o3kb", 0 }, { "o3lo", 1 }, { "vol", 10 },
-                              { "mode", 11 }, { "cut", 1300 }, { "emph", 4 }, { "contour", 3 }, { "ktrk", 70 }, { "fa", 0.8f }, { "fd", 3 }, { "fs", 5 }, { "fr", 3 },
-                              { "aa", 0.6f }, { "ad", 2 }, { "as", 9 }, { "ar", 3 }, { "oscmod", 0 }, { "modamt", 0 }, { "vel", 30 }, { "drift", 30 }, { "noise", 0 } } },
-        { "Sweep Pad",      { { "osc1saw", 1 }, { "osc1tri", 0 }, { "osc1pul", 0 }, { "osc2saw", 1 }, { "osc2tri", 0 }, { "osc2pul", 0 }, { "osc2tune", -0.12f },
-                              { "osc1lvl", 7 }, { "osc2lvl", 7 }, { "osc3lvl", 0 }, { "osc3rng", 3 }, { "osc3tri", 1 }, { "osc3saw", 0 }, { "o3kb", 0 }, { "o3lo", 1 },
-                              { "mode", 0 }, { "cut", 300 }, { "emph", 6 }, { "contour", 6 }, { "ktrk", 50 }, { "fa", 4 }, { "fd", 6 }, { "fs", 2 }, { "fr", 4 },
-                              { "aa", 1.5f }, { "ad", 3 }, { "as", 10 }, { "ar", 3.5f }, { "oscmod", 0 }, { "filtmod", 0 }, { "modamt", 0 }, { "vel", 25 }, { "drift", 50 }, { "noise", 0.5f }, { "pink", 1 } } },
-    };
-    return p;
-}
-
-//==============================================================================
-class OBProcessor : public AudioProcessor
-{
-public:
-    OBProcessor() : AudioProcessor (BusesProperties().withOutput ("Output", AudioChannelSet::stereo(), true)),
-                    apvts (*this, nullptr, "OBM8", makeLayout())
-    {
-        for (int v = 0; v < obm::kVoices; ++v) voices[v].init ((uint32_t) (v * 7919 + 17));
-        // first voice of every zone set up so that each zone is playable at once: zone 1 owns all 8 voices
-    }
-    const String getName() const override { return "OBM-8"; }
-    bool acceptsMidi() const override { return true; }
-    bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 5.0; }
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram (int) override {}
-    const String getProgramName (int) override { return {}; }
-    void changeProgramName (int, const String&) override {}
-    bool isBusesLayoutSupported (const BusesLayout& l) const override { return l.getMainOutputChannelSet() == AudioChannelSet::stereo(); }
-    bool hasEditor() const override { return true; }
-    AudioProcessorEditor* createEditor() override;
-
-    void prepareToPlay (double sr, int block) override
-    {
-        os = std::make_unique<dsp::Oversampling<float>> (2, 1, dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true);
-        os->initProcessing ((size_t) block);
-        for (auto& v : voices) { v.fs = sr * 2.0; v.flt.reset(); v.fenv.kill(); v.aenv.kill(); v.note = -1; }
-        setLatencySamples ((int) std::round (os->getLatencyInSamples()));
-        masterSm.reset (sr, 0.05);
-    }
-    void releaseResources() override {}
-
-    void processBlock (AudioBuffer<float>& buf, MidiBuffer& midi) override
-    {
-        ScopedNoDenormals nd;
-        const int n = buf.getNumSamples();
-        buf.clear();
-        readParams();
-        dsp::AudioBlock<float> block (buf);
-        auto up = os->processSamplesUp (block);
-        up.clear();
-        float* L = up.getChannelPointer (0); float* R = up.getChannelPointer (1);
-        int pos = 0;
-        for (const auto m : midi) {
-            const int at = jlimit (0, n, m.samplePosition);
-            render (L, R, pos * 2, at * 2);
-            handle (m.getMessage());
-            pos = at;
-        }
-        render (L, R, pos * 2, n * 2);
-        os->processSamplesDown (block);
-        masterSm.setTargetValue (Decibels::decibelsToGain (apvts.getRawParameterValue ("master")->load()));
-        masterSm.applyGain (buf, n);
-        for (int v = 0; v < obm::kVoices; ++v) activity[v].store (voices[v].active() ? (float) voices[v].aenv.v : 0.0f);
-    }
-
-    void getStateInformation (MemoryBlock& d) override { auto st = apvts.copyState(); st.setProperty ("editZone", editZone, nullptr); if (auto x = st.createXml()) copyXmlToBinary (*x, d); }
-    void setStateInformation (const void* d, int s) override
-    {
-        if (auto x = getXmlFromBinary (d, s)) if (x->hasTagName (apvts.state.getType())) {
-            auto st = ValueTree::fromXml (*x); editZone = jlimit (0, obm::kZones - 1, (int) st.getProperty ("editZone", 0)); apvts.replaceState (st);
-        }
-    }
-
-    void loadFactory (int i, int zone)
-    {
-        const auto& pr = factory()[(size_t) jlimit (0, (int) factory().size() - 1, i)];
-        for (auto& kv : pr.v)
-            if (auto* q = apvts.getParameter (zp (zone, kv.first))) { q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (kv.second)); q->endChangeGesture(); }
-    }
-
-    AudioProcessorValueTreeState apvts;
-    std::atomic<float> activity[obm::kVoices] {};
-    int editZone = 0;
-
-private:
-    float P (const String& id) const { auto* a = apvts.getRawParameterValue (id); return a ? a->load() : 0.0f; }
-    void readParams()
-    {
-        for (int z = 0; z < obm::kZones; ++z) {
-            auto& p = patch[z];
-            for (int o = 0; o < 3; ++o) {
-                const String O = "osc" + String (o + 1);
-                p.range[o] = (int) P (zp (z, (O + "rng").toRawUTF8())) - 2;
-                p.tune[o] = P (zp (z, (O + "tune").toRawUTF8()));
-                p.saw[o] = P (zp (z, (O + "saw").toRawUTF8())) > 0.5f; p.tri[o] = P (zp (z, (O + "tri").toRawUTF8())) > 0.5f; p.pulse[o] = P (zp (z, (O + "pul").toRawUTF8())) > 0.5f;
-                p.pw[o] = P (zp (z, (O + "pw").toRawUTF8())) * 0.01;
-                const double lv = P (zp (z, (O + "lvl").toRawUTF8())) / 10.0; p.level[o] = lv * lv;
-            }
-            p.sync2 = P (zp (z, "sync")) > 0.5f; p.osc3Kb = P (zp (z, "o3kb")) > 0.5f; p.osc3Lo = P (zp (z, "o3lo")) > 0.5f;
-            const double nz = P (zp (z, "noise")) / 10.0; p.noise = nz * nz; p.pink = P (zp (z, "pink")) > 0.5f;
-            p.mode = (int) P (zp (z, "mode")); p.cutoff = P (zp (z, "cut")); p.emphasis = P (zp (z, "emph")) / 10.0;
-            p.contour = P (zp (z, "contour")) / 10.0; p.keytrack = P (zp (z, "ktrk")) / 100.0;
-            p.fa = P (zp (z, "fa")); p.fd = P (zp (z, "fd")); p.fs = P (zp (z, "fs")) / 10.0; p.fr = P (zp (z, "fr"));
-            p.aa = P (zp (z, "aa")); p.ad = P (zp (z, "ad")); p.as = P (zp (z, "as")) / 10.0; p.ar = P (zp (z, "ar"));
-            p.glide = P (zp (z, "glide")); p.glideOn = P (zp (z, "glon")) > 0.5f;
-            p.modMix = P (zp (z, "modmix")) / 10.0; const double ma = P (zp (z, "modamt")) / 10.0; p.modAmt = ma * ma;
-            p.oscMod = P (zp (z, "oscmod")) > 0.5f; p.filtMod = P (zp (z, "filtmod")) > 0.5f;
-            p.velocity = P (zp (z, "vel")) / 100.0; const double vo = P (zp (z, "vol")) / 10.0; p.volume = vo * vo;
-            p.bend = P (zp (z, "bend")); p.drift = P (zp (z, "drift")) / 100.0 * 2.0;
-            auto& zn = zones[z];
-            const bool on = P (zp (z, "on")) > 0.5f;
-            if (zn.on && ! on) for (int v = 0; v < obm::kVoices; ++v) if (voices[v].zone == z) voices[v].release();
-            zn.on = on; zn.channel = (int) P (zp (z, "ch")); zn.lo = (int) P (zp (z, "lo")); zn.hi = (int) P (zp (z, "hi"));
-            const int mode = (int) P (zp (z, "assign"));
-            if (mode != zn.mode) { zn.mode = mode; zn.nHeld = 0; }
-        }
-        for (int v = 0; v < obm::kVoices; ++v) {
-            voiceZone[v] = (int) P (vp (v, "zone"));
-            const double a = (P (vp (v, "pan")) / 100.0 + 1.0) * obm::kPi * 0.25;
-            gL[v] = (float) std::cos (a); gR[v] = (float) std::sin (a);
-        }
-    }
-
-    void render (float* L, float* R, int from, int to)
-    {
-        for (int v = 0; v < obm::kVoices; ++v) {
-            auto& vc = voices[v];
-            if (! vc.active() || vc.zone < 0) continue;
-            const auto& p = patch[vc.zone]; const auto& zn = zones[vc.zone];
-            const double bendSemi = zn.bend * p.bend;
-            for (int i = from; i < to; ++i) {
-                const float y = (float) vc.render (p, zn.mw, bendSemi) * 0.9f;
-                L[i] += y * gL[v]; R[i] += y * gR[v];
-            }
-        }
-    }
-
-    std::vector<int> voicesOf (int z) const { std::vector<int> r; for (int v = 0; v < obm::kVoices; ++v) if (voiceZone[v] == z) r.push_back (v); return r; }
-    void play (int v, int z, int note, double vel)
-    {
-        auto& vc = voices[v];
-        if (vc.zone != z) { vc.flt.reset(); vc.pitch = note; }
-        if (! vc.active()) vc.pitch = note;
-        vc.zone = z; vc.age = ++ageCounter; vc.keyDown = true;
-        vc.start (note, vel, false);
-    }
-    void handle (const MidiMessage& m)
-    {
-        const int ch = m.getChannel();
-        if (m.isNoteOn()) {
-            const int note = m.getNoteNumber(); const double vel = m.getFloatVelocity();
-            for (int z = 0; z < obm::kZones; ++z) {
-                auto& zn = zones[z];
-                if (! zn.accepts (ch, note)) continue;
-                const auto list = voicesOf (z);
-                if (list.empty()) continue;
-                if (zn.mode >= obm::UniLo) {                                   // unison: every voice of the zone on one note
-                    zn.addHeld (note);
-                    const int u = zn.unisonNote();
-                    for (int v : list) {
-                        auto& vc = voices[v];
-                        const bool legato = vc.zone == z && vc.keyDown && vc.active();
-                        if (legato) { vc.target = u; vc.note = u; }
-                        else play (v, z, u, vel);
-                    }
-                    continue;
-                }
-                int pick = -1;
-                if (zn.mode == obm::Rotate) { pick = list[(size_t) (zn.rot % (int) list.size())]; zn.rot = (zn.rot + 1) % (int) list.size(); }
-                else if (zn.mode == obm::Reassign) {
-                    for (int v : list) if (voices[v].note == note && voices[v].zone == z) { pick = v; break; }        // the voice that last played this note
-                    if (pick < 0) pick = oldestFree (list);
-                } else {                                                                                             // Reset: lowest free voice first
-                    for (int v : list) if (! voices[v].active()) { pick = v; break; }
-                    if (pick < 0) pick = oldest (list);
-                }
-                play (pick, z, note, vel);
-            }
-        } else if (m.isNoteOff()) {
-            const int note = m.getNoteNumber();
-            for (int z = 0; z < obm::kZones; ++z) {
-                auto& zn = zones[z];
-                if (! zn.accepts (ch, note)) continue;
-                if (zn.mode >= obm::UniLo) {
-                    zn.removeHeld (note);
-                    const int u = zn.unisonNote();
-                    for (int v : voicesOf (z)) {
-                        auto& vc = voices[v]; if (vc.zone != z) continue;
-                        if (u < 0) { vc.keyDown = false; if (! zn.sustain) vc.release(); }
-                        else { vc.target = u; vc.note = u; }
-                    }
-                    continue;
-                }
-                for (int v = 0; v < obm::kVoices; ++v) {
-                    auto& vc = voices[v];
-                    if (vc.zone == z && vc.note == note && vc.keyDown) { vc.keyDown = false; if (! zn.sustain) vc.release(); }
-                }
-            }
-        } else if (m.isController() || m.isPitchWheel() || m.isAllNotesOff() || m.isAllSoundOff()) {
-            for (int z = 0; z < obm::kZones; ++z) {
-                auto& zn = zones[z];
-                if (! (zn.on && (zn.channel == 0 || zn.channel == ch))) continue;
-                if (m.isPitchWheel()) zn.bend = (m.getPitchWheelValue() - 8192) / 8192.0;
-                else if (m.isAllNotesOff() || m.isAllSoundOff()) { zn.nHeld = 0; for (auto& vc : voices) if (vc.zone == z) { vc.keyDown = false; vc.release(); } }
-                else if (m.getControllerNumber() == 1) zn.mw = m.getControllerValue() / 127.0;
-                else if (m.getControllerNumber() == 64) {
-                    zn.sustain = m.getControllerValue() >= 64;
-                    if (! zn.sustain) for (auto& vc : voices) if (vc.zone == z && ! vc.keyDown && vc.held) vc.release();
-                }
-            }
-        }
-    }
-    int oldest (const std::vector<int>& list) const { int b = list[0]; for (int v : list) if (voices[v].age < voices[b].age) b = v; return b; }
-    int oldestFree (const std::vector<int>& list) const
-    {
-        int b = -1; for (int v : list) if (! voices[v].active() && (b < 0 || voices[v].age < voices[b].age)) b = v;
-        return b >= 0 ? b : oldest (list);
-    }
-
-    struct V : obm::Voice { bool keyDown = false; };
-    V voices[obm::kVoices];
-    obm::Patch patch[obm::kZones];
-    obm::Zone zones[obm::kZones];
-    int voiceZone[obm::kVoices] {};
-    float gL[obm::kVoices] {}, gR[obm::kVoices] {};
-    uint32_t ageCounter = 0;
-    std::unique_ptr<dsp::Oversampling<float>> os;
-    SmoothedValue<float, ValueSmoothingTypes::Multiplicative> masterSm { 1.0f };
-};
+#include <map>
 
 //==============================================================================
 // the look: every colour and the text size, editable in SETTINGS, saved for every OBM-8
@@ -453,8 +116,6 @@ public:
         }
     }
 };
-// numbers 0 ... 10 along the travel, as on a Minimoog panel
-static std::vector<Mark> zeroTen() { std::vector<Mark> m; for (int i = 0; i <= 10; ++i) m.push_back ({ i / 10.0f, i % 2 == 0 ? String (i) : String() }); return m; }
 
 //==============================================================================
 // word switch: the word is the button, lit yellow when on
@@ -613,26 +274,314 @@ private:
     Rectangle<int> box;
 };
 
+
+//==============================================================================
+// value box: drag up / down, shows the value as text (keys, transpose, detune, CC numbers)
+class DragBox : public Slider
+{
+public:
+    std::function<String (int)> fmt;
+    DragBox() : Slider (Slider::LinearBarVertical, Slider::NoTextBox) { setMouseDragSensitivity (300); setSliderSnapsToMousePosition (false); setDoubleClickReturnValue (true, 0.0); }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        g.setColour (L.panel.darker (0.3f)); g.fillRoundedRectangle (r, 4);
+        g.setColour (L.dim.withAlpha (isMouseOverOrDragging() ? 0.7f : 0.35f)); g.drawRoundedRectangle (r, 4, 1.0f);
+        g.setColour (L.text); g.setFont (uiFont (12.0f, 1));
+        g.drawText (fmt ? fmt ((int) std::round (getValue())) : String ((int) getValue()), r, Justification::centred, false);
+    }
+};
+
+// matrix amount: a bar that fills from the centre, drag left / right, double-click for zero
+class AmtBar : public Slider
+{
+public:
+    AmtBar() : Slider (Slider::LinearHorizontal, Slider::NoTextBox) { setSliderSnapsToMousePosition (false); setDoubleClickReturnValue (true, 0.0); setMouseDragSensitivity (220); setVelocityBasedMode (false); }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        g.setColour (L.panel.darker (0.3f)); g.fillRoundedRectangle (r, 4);
+        const float v = (float) getValue() / 100.0f, cx = r.getCentreX(), w = r.getWidth() * 0.5f - 3;
+        auto bar = Rectangle<float> (v >= 0 ? cx : cx + v * w, r.getY() + 3, std::abs (v) * w, r.getHeight() - 6);
+        g.setColour (L.lit.withAlpha (0.75f)); g.fillRoundedRectangle (bar, 2);
+        g.setColour (L.dim.withAlpha (0.5f)); g.drawLine (cx, r.getY() + 1, cx, r.getY() + 4, 1.0f); g.drawLine (cx, r.getBottom() - 4, cx, r.getBottom() - 1, 1.0f);
+        g.setColour (L.dim.withAlpha (isMouseOverOrDragging() ? 0.7f : 0.35f)); g.drawRoundedRectangle (r, 4, 1.0f);
+        g.setColour (L.text); g.setFont (uiFont (12.0f, 1));
+        const int iv = (int) std::round (getValue());
+        g.drawText ((iv > 0 ? "+" : "") + String (iv), r, Justification::centred, false);
+    }
+};
+
+// the X that closes a page
+struct CloseX : public Button
+{
+    CloseX() : Button ("close") {}
+    void paintButton (Graphics& g, bool over, bool) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (7);
+        g.setColour (over ? Look::get().lit : Look::get().text.withAlpha (0.8f));
+        g.drawLine (r.getX(), r.getY(), r.getRight(), r.getBottom(), 2.0f); g.drawLine (r.getRight(), r.getY(), r.getX(), r.getBottom(), 2.0f);
+    }
+};
+
+// a page over the panel: dark backdrop, a box with its title, an X. Its header key or the X closes it.
+class Page : public Component
+{
+public:
+    std::function<void()> onClose;
+    String title; int boxW = 800, boxH = 400;
+    std::vector<std::pair<String, Rectangle<int>>> labels, heads;
+    Page (const String& t, int w, int h) : title (t), boxW (w), boxH (h) { addAndMakeVisible (close); close.onClick = [this] { if (onClose) onClose(); }; }
+    Rectangle<int> box;
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        g.fillAll (Colours::black.withAlpha (0.55f));
+        g.setColour (L.panel.brighter (0.05f)); g.fillRoundedRectangle (box.toFloat(), 8);
+        g.setColour (L.dim.withAlpha (0.4f)); g.drawRoundedRectangle (box.toFloat(), 8, 1.0f);
+        g.setColour (L.text); g.setFont (uiFont (18.0f, 2)); g.drawText (title, box.getX() + 20, box.getY() + 14, 400, 24, Justification::left);
+        for (auto& h : heads) { g.setColour (L.section); g.fillRoundedRectangle (h.second.toFloat(), 6); g.setColour (L.text); g.setFont (uiFont (12.0f, 2)); g.drawText (h.first, h.second.getX() + 10, h.second.getY() + 6, h.second.getWidth() - 20, 14, Justification::left); }
+        g.setColour (L.dim); g.setFont (uiFont (10.5f, 2));
+        for (auto& l : labels) g.drawFittedText (l.first, l.second, Justification::centred, 2);
+        paintExtra (g);
+    }
+    virtual void paintExtra (Graphics&) {}
+    virtual void layoutPage() {}
+    void resized() override
+    {
+        box = getLocalBounds().withSizeKeepingCentre (boxW, boxH);
+        close.setBounds (box.getRight() - 40, box.getY() + 12, 28, 28);
+        labels.clear(); heads.clear();
+        layoutPage();
+    }
+    void mouseDown (const MouseEvent& e) override { if (! box.contains (e.getPosition()) && onClose) onClose(); }
+private:
+    CloseX close;
+};
+
+using SA = AudioProcessorValueTreeState::SliderAttachment;
+using BA = AudioProcessorValueTreeState::ButtonAttachment;
+using CA = AudioProcessorValueTreeState::ComboBoxAttachment;
+struct Attach
+{
+    AudioProcessorValueTreeState& st;
+    std::vector<std::unique_ptr<SA>> s; std::vector<std::unique_ptr<BA>> b; std::vector<std::unique_ptr<CA>> c;
+    explicit Attach (AudioProcessorValueTreeState& a) : st (a) {}
+    void slider (Slider& k, const String& id) { s.push_back (std::make_unique<SA> (st, id, k)); }
+    void toggle (Button& w, const String& id) { w.setClickingTogglesState (true); b.push_back (std::make_unique<BA> (st, id, w)); }
+    void box (ComboBox& x, const String& id)
+    {
+        if (auto* p = dynamic_cast<AudioParameterChoice*> (st.getParameter (id))) { x.clear (dontSendNotification); for (int i = 0; i < p->choices.size(); ++i) x.addItem (p->choices[i], i + 1); }
+        c.push_back (std::make_unique<CA> (st, id, x));
+    }
+    void clear() { s.clear(); b.clear(); c.clear(); }
+};
+static std::vector<Mark> zeroTen() { std::vector<Mark> m; for (int i = 0; i <= 10; ++i) m.push_back ({ i / 10.0f, i % 2 == 0 ? String (i) : String() }); return m; }
+static std::vector<Mark> pctMarks() { return { { 0.0f, "0" }, { 0.25f, "" }, { 0.5f, "50" }, { 0.75f, "" }, { 1.0f, "100" } }; }
+static std::vector<Mark> pctProp (const NormalisableRange<float>& r, std::initializer_list<float> vals, std::function<String (float)> f)
+{
+    std::vector<Mark> m; for (float v : vals) m.push_back ({ r.convertTo0to1 (v), f ? f (v) : String() }); return m;
+}
+static void equalise (const std::vector<Knob*>& ks)
+{
+    float D = 1e9f; for (auto* k : ks) { k->forceD = 0; D = jmin (D, k->naturalD()); }
+    for (auto* k : ks) { k->forceD = D; k->repaint(); }
+}
+
+//==============================================================================
+// ZONES: MIDI only. Which channel and keys go to which voices, transposed. Several zones may cover the same keys:
+// give each its own transpose and voices, and one key plays a chord that rotates through the voices.
+class ZonesPage : public Page
+{
+public:
+    explicit ZonesPage (OBProcessor& p) : Page ("ZONES  -  VOICES", 1220, 570), proc (p), at (p.apvts)
+    {
+        for (int z = 0; z < obm::kZones; ++z) {
+            on[z].setButtonText ("ON"); addAndMakeVisible (on[z]); at.toggle (on[z], zid (z, "on"));
+            addAndMakeVisible (ch[z]); at.box (ch[z], zid (z, "ch"));
+            addAndMakeVisible (as[z]); at.box (as[z], zid (z, "assign"));
+            for (auto* d : { &lo[z], &hi[z] }) { d->fmt = [] (int v) { return noteName (v); }; addAndMakeVisible (*d); }
+            at.slider (lo[z], zid (z, "lo")); at.slider (hi[z], zid (z, "hi"));
+            tr[z].fmt = [] (int v) { return (v > 0 ? "+" : "") + String (v) + " st"; }; addAndMakeVisible (tr[z]); at.slider (tr[z], zid (z, "trans"));
+        }
+        for (int v = 0; v < obm::kVoices; ++v) {
+            addAndMakeVisible (vz[v]); at.box (vz[v], vid (v, "zone"));
+            vt[v].fmt = [] (int x) { return (x > 0 ? "+" : "") + String (x) + " st"; }; addAndMakeVisible (vt[v]); at.slider (vt[v], vid (v, "trans"));
+            vd[v].fmt = [] (int x) { return (x > 0 ? "+" : "") + String (x) + " ct"; }; addAndMakeVisible (vd[v]); at.slider (vd[v], vid (v, "det"));
+            pan[v].name = "VOICE " + String (v + 1); pan[v].marks = { { 0.0f, "L" }, { 0.25f, "" }, { 0.5f, "C" }, { 0.75f, "" }, { 1.0f, "R" } };
+            addAndMakeVisible (pan[v]); at.slider (pan[v], vid (v, "pan"));
+        }
+    }
+    float lights[obm::kVoices] {};
+    void layoutPage() override
+    {
+        const int x0 = box.getX() + 16, w = box.getWidth() - 32;
+        Rectangle<int> zr (x0, box.getY() + 52, w, 236); heads.push_back ({ "ZONES  -  MIDI CHANNEL, KEYS, VOICE ASSIGNMENT, TRANSPOSE", zr });
+        const int zw = (w - 16) / obm::kZones;
+        for (int z = 0; z < obm::kZones; ++z) {
+            const int zx = zr.getX() + 8 + z * zw, y = zr.getY() + 28, cw = zw - 16;
+            labels.push_back ({ "ZONE " + String (z + 1), { zx, y, zw, 14 } });
+            on[z].setBounds (zx + zw / 2 - 22, y + 18, 44, 20);
+            ch[z].setBounds (zx + 8, y + 44, cw, 22);
+            lo[z].setBounds (zx + 8, y + 72, (cw - 6) / 2, 22); hi[z].setBounds (zx + 14 + (cw - 6) / 2, y + 72, (cw - 6) / 2, 22);
+            as[z].setBounds (zx + 8, y + 100, cw, 22);
+            labels.push_back ({ "TRANSPOSE", { zx, y + 128, zw, 12 } });
+            tr[z].setBounds (zx + 8, y + 142, cw, 22);
+            countArea[z] = { zx, y + 172, zw, 14 };
+        }
+        Rectangle<int> vr (x0, zr.getBottom() + 10, w, 232); heads.push_back ({ "VOICES  -  ZONE, TRANSPOSE, DETUNE, PAN", vr });
+        const int vw = (w - 8) / obm::kVoices;
+        for (int v = 0; v < obm::kVoices; ++v) {
+            const int vx = vr.getX() + 4 + v * vw;
+            vz[v].setBounds (vx + 4, vr.getY() + 28, vw - 8, 22);
+            vt[v].setBounds (vx + 4, vr.getY() + 56, vw - 8, 22);
+            vd[v].setBounds (vx + 4, vr.getY() + 84, vw - 8, 22);
+            pan[v].setBounds (vx, vr.getY() + 110, vw, vr.getHeight() - 112);
+            pan[v].led = &lights[v];
+        }
+        std::vector<Knob*> ks; for (auto& k : pan) ks.push_back (&k); equalise (ks);
+        helpArea = { x0, vr.getBottom() + 6, w, 30 };
+    }
+    void paintExtra (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        g.setFont (uiFont (10.5f, 1));
+        for (int z = 0; z < obm::kZones; ++z) {
+            const int c = proc.voiceCount (z);
+            g.setColour (c == 0 ? L.lit.withAlpha (0.8f) : L.dim);
+            g.drawText (c == 0 ? String ("NO VOICES - SET BELOW") : String (c) + (c == 1 ? " VOICE" : " VOICES"), countArea[z], Justification::centred, false);
+        }
+        g.setColour (L.dim); g.setFont (uiFont (11.0f, 1));
+        g.drawFittedText ("Zones only route MIDI to the voices; all voices play the same sound. For a chord from one key, let several zones cover the same keys "
+                          "and channel, each with its own transpose and voices: in ROTATE every new note moves on to the next voices.", helpArea, Justification::centred, 2);
+    }
+private:
+    OBProcessor& proc; Attach at;
+    Word on[obm::kZones]; Box ch[obm::kZones], as[obm::kZones], vz[obm::kVoices];
+    DragBox lo[obm::kZones], hi[obm::kZones], tr[obm::kZones], vt[obm::kVoices], vd[obm::kVoices];
+    Knob pan[obm::kVoices];
+    Rectangle<int> countArea[obm::kZones], helpArea;
+};
+
+//==============================================================================
+// MATRIX: 16 slots, source x via x amount -> destination; LFO 2 and the two free CCs
+class MatrixPage : public Page
+{
+public:
+    explicit MatrixPage (OBProcessor& p) : Page ("MODULATION MATRIX", 1220, 566), at (p.apvts)
+    {
+        for (int s = 0; s < obm::kSlots; ++s) {
+            for (auto* b : { &src[s], &via[s], &dst[s] }) addAndMakeVisible (*b);
+            at.box (src[s], mid (s, "src")); at.box (via[s], mid (s, "via")); at.box (dst[s], mid (s, "dst"));
+            via[s].setTooltip ("Scales the amount: NONE = full amount");
+            addAndMakeVisible (amt[s]); at.slider (amt[s], mid (s, "amt"));
+        }
+        addAndMakeVisible (lfoWave); at.box (lfoWave, "lfo2wave");
+        speed.name = "LFO 2 SPEED"; speed.marks = { { 0.0f, ".05" }, { 0.25f, "" }, { 0.5f, "4" }, { 0.75f, "" }, { 1.0f, "40" } };
+        addAndMakeVisible (speed); at.slider (speed, "lfo2speed");
+        for (auto* d : { &ccA, &ccB }) { d->fmt = [] (int v) { return "CC " + String (v); }; addAndMakeVisible (*d); }
+        at.slider (ccA, "cca"); at.slider (ccB, "ccb");
+    }
+    void layoutPage() override
+    {
+        const int x0 = box.getX() + 16, w = box.getWidth() - 32;
+        Rectangle<int> top (x0, box.getY() + 52, w, 146); heads.push_back ({ "LFO 2  -  FREE CONTROLLERS", top });
+        labels.push_back ({ "LFO 2 WAVE", { top.getX() + 20, top.getY() + 40, 140, 14 } });
+        lfoWave.setBounds (top.getX() + 20, top.getY() + 58, 140, 24);
+        speed.setBounds (top.getX() + 176, top.getY() + 22, 120, 122);
+        labels.push_back ({ "CC A", { top.getX() + 320, top.getY() + 40, 90, 14 } }); ccA.setBounds (top.getX() + 320, top.getY() + 58, 90, 24);
+        labels.push_back ({ "CC B", { top.getX() + 430, top.getY() + 40, 90, 14 } }); ccB.setBounds (top.getX() + 430, top.getY() + 58, 90, 24);
+        helpArea = { top.getX() + 540, top.getY() + 30, top.getWidth() - 560, 100 };
+        Rectangle<int> mr (x0, top.getBottom() + 10, w, box.getBottom() - top.getBottom() - 26); heads.push_back ({ "SLOTS", mr });
+        const int colW = (w - 24) / 2;
+        for (int c = 0; c < 2; ++c) {
+            const int cx = mr.getX() + 12 + c * colW, y = mr.getY() + 28;
+            const int ws[4] = { 140, 124, 120, 150 };
+            int x = cx + 26; const char* hd[4] = { "SOURCE", "VIA", "AMOUNT", "DESTINATION" };
+            for (int i = 0; i < 4; ++i) { labels.push_back ({ hd[i], { x, y, ws[i], 14 } }); x += ws[i] + 8; }
+            for (int r = 0; r < 8; ++r) {
+                const int s = c * 8 + r, ry = y + 20 + r * 36;
+                labels.push_back ({ String (s + 1), { cx, ry + 4, 22, 16 } });
+                x = cx + 26;
+                src[s].setBounds (x, ry, ws[0], 24); x += ws[0] + 8;
+                via[s].setBounds (x, ry, ws[1], 24); x += ws[1] + 8;
+                amt[s].setBounds (x, ry, ws[2], 24); x += ws[2] + 8;
+                dst[s].setBounds (x, ry, ws[3], 24);
+            }
+        }
+        equalise ({ &speed });
+    }
+    void paintExtra (Graphics& g) override
+    {
+        g.setColour (Look::get().dim); g.setFont (uiFont (11.0f, 1));
+        g.drawFittedText ("Every slot adds SOURCE x VIA x AMOUNT to its destination. LFO 1 is the MOD MIX wave and SPEED on the panel. "
+                          "Breath is CC2, foot CC4, expression CC11; CC A and CC B are any two controllers you choose. "
+                          "Chorus, delay and reverb mix follow only the controllers and LFOs.", helpArea, Justification::centredLeft, 4);
+    }
+private:
+    Attach at;
+    Box src[obm::kSlots], via[obm::kSlots], dst[obm::kSlots], lfoWave;
+    AmtBar amt[obm::kSlots]; Knob speed; DragBox ccA, ccB;
+    Rectangle<int> helpArea;
+};
+
+//==============================================================================
+class ArpPage : public Page
+{
+public:
+    explicit ArpPage (OBProcessor& p) : Page ("ARPEGGIATOR", 760, 230), at (p.apvts)
+    {
+        on.setButtonText ("ON"); hold.setButtonText ("HOLD");
+        for (auto* b : { &on, &hold }) addAndMakeVisible (*b);
+        at.toggle (on, "arpon"); at.toggle (hold, "arphold");
+        for (auto* b : { &mode, &oct, &rate }) addAndMakeVisible (*b);
+        at.box (mode, "arpmode"); at.box (oct, "arpoct"); at.box (rate, "arprate");
+        gate.name = "GATE"; gate.marks = { { 0.0f, "5" }, { 0.25f, "" }, { 0.5f, "50" }, { 0.75f, "" }, { 1.0f, "100" } };
+        swing.name = "SWING"; swing.marks = { { 0.0f, "0" }, { 1.0f / 3, "25" }, { 2.0f / 3, "50" }, { 1.0f, "75" } };
+        for (auto* k : { &gate, &swing }) addAndMakeVisible (*k);
+        at.slider (gate, "arpgate"); at.slider (swing, "arpswing");
+    }
+    void layoutPage() override
+    {
+        Rectangle<int> r (box.getX() + 16, box.getY() + 52, box.getWidth() - 32, box.getHeight() - 68); heads.push_back ({ "PATTERN  -  FOLLOWS THE HOST TEMPO", r });
+        const int y = r.getY() + 50;
+        on.setBounds (r.getX() + 20, y + 18, 44, 22); hold.setBounds (r.getX() + 70, y + 18, 60, 22);
+        const char* hd[3] = { "MODE", "OCTAVES", "RATE" }; Box* bx[3] = { &mode, &oct, &rate };
+        for (int i = 0; i < 3; ++i) { labels.push_back ({ hd[i], { r.getX() + 150 + i * 118, y, 110, 14 } }); bx[i]->setBounds (r.getX() + 150 + i * 118, y + 18, 110, 24); }
+        gate.setBounds (r.getX() + 510, r.getY() + 22, 110, r.getHeight() - 24);
+        swing.setBounds (r.getX() + 615, r.getY() + 22, 110, r.getHeight() - 24);
+        equalise ({ &gate, &swing });
+    }
+private:
+    Attach at; Word on, hold; Box mode, oct, rate; Knob gate, swing;
+};
+
 //==============================================================================
 class OBEditor : public AudioProcessorEditor, private Timer
 {
 public:
-    static constexpr int kW = 1180, kH = 720;
-    explicit OBEditor (OBProcessor& p) : AudioProcessorEditor (p), proc (p)
+    static constexpr int kW = 1400, kH = 730;
+    explicit OBEditor (OBProcessor& p) : AudioProcessorEditor (p), proc (p), at (p.apvts), zonesPage (p), matrixPage (p), arpPage (p)
     {
         setLookAndFeel (&lnf);
         addAndMakeVisible (content);
         // header
-        for (int z = 0; z < obm::kZones; ++z) {
-            zoneKey[z].setButtonText ("ZONE " + String (z + 1)); zoneKey[z].setClickingTogglesState (false);
-            zoneKey[z].onClick = [this, z] { editZone (z); };
-            content.addAndMakeVisible (zoneKey[z]);
+        pageKey[0].setButtonText ("ZONES"); pageKey[1].setButtonText ("MATRIX"); pageKey[2].setButtonText ("ARP");
+        Page* pages[3] = { &zonesPage, &matrixPage, &arpPage };
+        for (int i = 0; i < 3; ++i) {
+            content.addAndMakeVisible (pageKey[i]);
+            pageKey[i].onClick = [this, i] { showPage (openPage == i ? -1 : i); };
+            content.addChildComponent (*pages[i]);
+            pages[i]->onClose = [this] { showPage (-1); };
         }
-        presets.setTextWhenNothingSelected ("PRESETS");
-        for (int i = 0; i < (int) factory().size(); ++i) presets.addItem (factory()[(size_t) i].name, i + 1);
-        presets.onChange = [this] { const int i = presets.getSelectedItemIndex(); presets.setSelectedId (0, dontSendNotification); if (i >= 0) proc.loadFactory (i, proc.editZone); };
-        presets.setTooltip ("Load a sound into the zone you are editing");
+        buildPresetMenu();
+        presets.onChange = [this] { const int id = presets.getSelectedId(); if (id > 0) { proc.loadPreset (id - 1); } presets.setSelectedId (0, dontSendNotification); presets.setTextWhenNothingSelected (proc.presetName.isEmpty() ? "PRESETS" : proc.presetName); };
+        presets.setTextWhenNothingSelected (proc.presetName.isEmpty() ? "PRESETS" : proc.presetName);
         content.addAndMakeVisible (presets);
+        content.addAndMakeVisible (caps); at.box (caps, "caps");
+        caps.setTooltip ("The capacitors in the voice outputs, the summing bus and the output stage");
         settingsKey.setButtonText ("SETTINGS"); settingsKey.onClick = [this] { showSettings (! settings.isVisible()); };
         content.addAndMakeVisible (settingsKey);
         for (auto* b : { &zoomOut, &zoomIn, &zoomPct }) content.addAndMakeVisible (*b);
@@ -641,74 +590,87 @@ public:
         zoomPct.onClick = [this] { PopupMenu m; for (int pc : { 70, 80, 90, 100, 110, 125, 150, 175, 200 }) m.addItem (pc, String (pc) + "%", true, (int) std::round (scale * 100) == pc);
                                    m.showMenuAsync (PopupMenu::Options().withTargetComponent (&zoomPct), [this] (int r) { if (r > 0) setScale (r / 100.0f); }); };
 
-        // patch controls
+        // oscillators
         const char* rng[5] = { "32", "16", "8", "4", "2" };
         for (int o = 0; o < 3; ++o) {
+            const String O = "osc" + String (o + 1);
             std::vector<Mark> rm; for (int i = 0; i < 5; ++i) rm.push_back ({ i / 4.0f, rng[i] });
-            knob (oRange[o], "RANGE", rm);
+            knob (oRange[o], "RANGE", rm, O + "rng");
             std::vector<Mark> tm;
             if (o == 0) tm = { { 0.0f, "-1" }, { 0.25f, "" }, { 0.5f, "0" }, { 0.75f, "" }, { 1.0f, "+1" } };
             else for (int s = -7; s <= 7; ++s) tm.push_back ({ (s + 7) / 14.0f, s == -7 || s == -3 || s == 0 || s == 3 || s == 7 ? (s > 0 ? "+" : "") + String (s) : String() });
-            knob (oTune[o], o == 0 ? "TUNE" : "FREQUENCY", tm);
+            knob (oTune[o], o == 0 ? "TUNE" : "FREQUENCY", tm, O + "tune");
             std::vector<Mark> pm; for (int i = 0; i <= 9; ++i) pm.push_back ({ i / 9.0f, i % 3 == 0 ? String (5 + i * 10) : String() });
-            knob (oPw[o], "PULSE WIDTH", pm);
-            knob (oLvl[o], "LEVEL", zeroTen());
-            for (auto* b : { &oSaw[o], &oTri[o], &oPul[o] }) content.addAndMakeVisible (*b);
+            knob (oPw[o], "PULSE WIDTH", pm, O + "pw");
+            knob (oLvl[o], "LEVEL", zeroTen(), O + "lvl");
             oSaw[o].setButtonText ("SAW"); oTri[o].setButtonText ("TRI"); oPul[o].setButtonText ("PULSE");
+            word (oSaw[o], O + "saw"); word (oTri[o], O + "tri"); word (oPul[o], O + "pul");
         }
         sync.setButtonText ("SYNC 2>1"); o3kb.setButtonText ("KB CONTROL"); o3lo.setButtonText ("LO");
         sync.setTooltip ("Osc 2 synced to osc 1"); o3kb.setTooltip ("Osc 3 follows the keyboard"); o3lo.setTooltip ("Osc 3 as a slow modulator");
-        for (auto* b : { &sync, &o3kb, &o3lo, &pink, &glon, &oscmod, &filtmod }) content.addAndMakeVisible (*b);
         pink.setButtonText ("PINK"); glon.setButtonText ("GLIDE ON"); oscmod.setButtonText ("OSC MOD"); filtmod.setButtonText ("FILTER MOD");
-        knob (noise, "NOISE", zeroTen());
-        for (int m = 0; m < obm::kModes; ++m) mode.addItem (obm::modeName (m), m + 1);
-        mode.setTooltip ("Matrix-12 filter mode"); content.addAndMakeVisible (mode);
-        knob (cut, "CUTOFF", zeroTen()); knob (emph, "EMPHASIS", zeroTen()); knob (contour, "CONTOUR", zeroTen());
-        knob (ktrk, "KB TRACK", zeroTen());
+        word (sync, "sync"); word (o3kb, "o3kb"); word (o3lo, "o3lo"); word (pink, "pink"); word (glon, "glon"); word (oscmod, "oscmod"); word (filtmod, "filtmod");
+        // filter and contours
+        content.addAndMakeVisible (mode); at.box (mode, "mode"); mode.setTooltip ("Matrix-12 filter mode");
+        knob (cut, "CUTOFF", zeroTen(), "cut"); knob (emph, "EMPHASIS", zeroTen(), "emph"); knob (contour, "CONTOUR", zeroTen(), "contour");
+        knob (ktrk, "KB TRACK", zeroTen(), "ktrk"); knob (drift, "DRIFT", zeroTen(), "drift");
         const char* adsr[4] = { "ATTACK", "DECAY", "SUSTAIN", "RELEASE" };
-        for (int i = 0; i < 4; ++i) { knob (fEnv[i], adsr[i], zeroTen()); knob (aEnv[i], adsr[i], zeroTen()); }
-        knob (glide, "GLIDE", zeroTen());
-        knob (modmix, "MOD MIX", { { 0.0f, "OSC3" }, { 0.2f, "" }, { 0.4f, "" }, { 0.6f, "" }, { 0.8f, "" }, { 1.0f, "NOISE" } });
-        knob (modamt, "MOD AMOUNT", zeroTen());
-        knob (vel, "VELOCITY", zeroTen()); knob (vol, "VOLUME", zeroTen());
+        const char* fe[4] = { "fa", "fd", "fs", "fr" }; const char* ae[4] = { "aa", "ad", "as", "ar" };
+        for (int i = 0; i < 4; ++i) { knob (fEnv[i], adsr[i], zeroTen(), fe[i]); knob (aEnv[i], adsr[i], zeroTen(), ae[i]); }
+        knob (vel, "VELOCITY", zeroTen(), "vel"); knob (vol, "VOLUME", zeroTen(), "vol");
+        // modulation and output
+        knob (modmix, "MOD MIX", { { 0.0f, "SRC" }, { 0.2f, "" }, { 0.4f, "" }, { 0.6f, "" }, { 0.8f, "" }, { 1.0f, "NOISE" } }, "modmix");
+        content.addAndMakeVisible (modWave); at.box (modWave, "modwave");
+        modWave.setTooltip ("What MOD MIX blends with noise: osc 3, or LFO 1 with this wave (osc 3 then stays free as a sound source)");
+        knob (modspeed, "SPEED", { { 0.0f, ".05" }, { 0.25f, "" }, { 0.5f, "4" }, { 0.75f, "" }, { 1.0f, "40" } }, "modspeed");
+        knob (modamt, "MOD AMOUNT", zeroTen(), "modamt");
+        knob (glide, "GLIDE", zeroTen(), "glide"); knob (noise, "NOISE", zeroTen(), "noise");
         std::vector<Mark> bm; for (int s = 1; s <= 12; ++s) bm.push_back ({ (s - 1) / 11.0f, s == 1 || s == 2 || s == 5 || s == 7 || s == 12 ? String (s) : String() });
-        knob (bend, "BEND RANGE", bm); knob (drift, "DRIFT", zeroTen());
-        knob (master, "MASTER", { { 0.0f, "-24" }, { 0.2f, "-18" }, { 0.4f, "-12" }, { 0.6f, "-6" }, { 0.8f, "0" }, { 1.0f, "+6" } });
-        masterAtt = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, "master", master);
-
-        // zones
-        for (int z = 0; z < obm::kZones; ++z) {
-            zOn[z].setButtonText ("ON"); content.addAndMakeVisible (zOn[z]);
-            zOnAtt[z] = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, zp (z, "on"), zOn[z]);
-            zCh[z].addItem ("OMNI", 1); for (int c = 1; c <= 16; ++c) zCh[z].addItem ("CH " + String (c), c + 1);
-            content.addAndMakeVisible (zCh[z]); zChAtt[z] = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, zp (z, "ch"), zCh[z]);
-            for (int a = 0; a < obm::kNumAssign; ++a) zAs[z].addItem (obm::assignName (a), a + 1);
-            content.addAndMakeVisible (zAs[z]); zAsAtt[z] = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, zp (z, "assign"), zAs[z]);
-            content.addAndMakeVisible (zLo[z]); content.addAndMakeVisible (zHi[z]);
-            zLoAtt[z] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, zp (z, "lo"), zLo[z]);
-            zHiAtt[z] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, zp (z, "hi"), zHi[z]);
-        }
-        for (int v = 0; v < obm::kVoices; ++v) {
-            for (int z = 1; z <= obm::kZones; ++z) vZone[v].addItem ("ZONE " + String (z), z);
-            content.addAndMakeVisible (vZone[v]); vZoneAtt[v] = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, vp (v, "zone"), vZone[v]);
-            knob (vPan[v], "VOICE " + String (v + 1), { { 0.0f, "L" }, { 0.25f, "" }, { 0.5f, "C" }, { 0.75f, "" }, { 1.0f, "R" } });
-            vPanAtt[v] = std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, vp (v, "pan"), vPan[v]);
-        }
+        knob (bend, "BEND RANGE", bm, "bend");
+        knob (spread, "SPREAD", zeroTen(), "spread");
+        spread.setTooltip ("Spreads the voices left and right, on top of each voice's own pan");
+        knob (master, "MASTER", { { 0.0f, "-24" }, { 0.2f, "-18" }, { 0.4f, "-12" }, { 0.6f, "-6" }, { 0.8f, "0" }, { 1.0f, "+6" } }, "master");
+        // effects
+        fxOn[0].setButtonText ("ON"); fxOn[1].setButtonText ("ON"); fxOn[2].setButtonText ("ON");
+        word (fxOn[0], "fxmodon"); word (fxOn[1], "dlon"); word (fxOn[2], "rvon");
+        content.addAndMakeVisible (fxType); at.box (fxType, "fxmodtype");
+        dlSync.setButtonText ("SYNC"); dlPing.setButtonText ("PING-PONG"); word (dlSync, "dlsync"); word (dlPing, "dlping");
+        auto& R = proc.apvts;
+        auto rangeOf = [&R] (const char* id) { return R.getParameterRange (id); };
+        auto f1 = [] (float v) { return v < 1 ? String (v, 1).trimCharactersAtStart ("0") : String ((int) std::round (v)); };
+        knob (chRate, "RATE", pctProp (rangeOf ("chrate"), { 0.05f, 0.2f, 0.8f, 2.f, 8.f }, f1), "chrate");
+        knob (chDepth, "DEPTH", pctMarks(), "chdepth");
+        knob (chDelay, "DELAY", pctProp (rangeOf ("chdelay"), { 1, 7, 13, 19, 25 }, f1), "chdelay");
+        knob (chMix, "MIX", pctMarks(), "chmix");
+        knob (flRate, "RATE", pctProp (rangeOf ("flrate"), { 0.02f, 0.1f, 0.5f, 1.5f, 5.f }, [] (float v) { return v < 1 ? String (v, 2).trimCharactersAtStart ("0") : String (v, 1); }), "flrate");
+        knob (flDepth, "DEPTH", pctMarks(), "fldepth");
+        knob (flManual, "MANUAL", pctProp (rangeOf ("flmanual"), { 0.1f, 0.5f, 2.f, 5.f, 10.f }, f1), "flmanual");
+        knob (flFb, "FEEDBACK", { { 0.0f, "-95" }, { 0.25f, "" }, { 0.5f, "0" }, { 0.75f, "" }, { 1.0f, "+95" } }, "flfb");
+        knob (flMix, "MIX", pctMarks(), "flmix");
+        knob (dlTime, "TIME", pctProp (rangeOf ("dltime"), { 1, 50, 300, 1000, 2000 }, [] (float v) { return v >= 1000 ? String ((int) (v / 1000)) + "s" : String ((int) v); }), "dltime");
+        { std::vector<Mark> dm; for (int i = 0; i < 13; ++i) dm.push_back ({ i / 12.0f, i == 5 ? "1/8" : i == 8 ? "1/4" : i == 11 ? "1/2" : i == 12 ? "1/1" : String() }); knob (dlDiv, "TIME", dm, "dldiv"); }
+        knob (dlFb, "FEEDBACK", { { 0.0f, "0" }, { 0.5f, "" }, { 1.0f, "95" } }, "dlfb");
+        knob (dlTone, "TONE", pctProp (rangeOf ("dltone"), { 500, 2000, 4000, 10000, 20000 }, [] (float v) { return v >= 1000 ? String ((int) (v / 1000)) + "k" : String ((int) v); }), "dltone");
+        knob (dlMix, "MIX", pctMarks(), "dlmix");
+        knob (rvDecay, "DECAY", pctProp (rangeOf ("rvdecay"), { 0.3f, 1.f, 3.f, 7.f, 15.f }, f1), "rvdecay");
+        knob (rvSize, "SIZE", { { 0.0f, "50" }, { 0.5f, "100" }, { 1.0f, "150" } }, "rvsize");
+        knob (rvPre, "PRE-DELAY", { { 0.0f, "0" }, { 0.25f, "50" }, { 0.5f, "100" }, { 0.75f, "150" }, { 1.0f, "200" } }, "rvpre");
+        knob (rvDamp, "DAMP", pctProp (rangeOf ("rvdamp"), { 1000, 3000, 6000, 12000, 20000 }, [] (float v) { return String ((int) (v / 1000)) + "k"; }), "rvdamp");
+        knob (rvMix, "MIX", pctMarks(), "rvmix");
 
         addChildComponent (settings);
         settings.onClose = [this] { showSettings (false); };
         settings.onChange = [this] { lnf.refresh(); repaintAll(); };
         tooltips = std::make_unique<TooltipWindow> (this, 700);
 
-        attachZone();
         setResizable (true, true);
-        scale = 1.0f;
         if (auto* c = getConstrainer()) { c->setFixedAspectRatio ((double) kW / kH); c->setSizeLimits (kW * 6 / 10, kH * 6 / 10, kW * 2, kH * 2); }
         setSize (kW, kH);
         startTimerHz (30);
     }
-    ~OBEditor() override { patchAtt.clear(); btnAtt.clear(); boxAtt.clear(); setLookAndFeel (nullptr); }
+    ~OBEditor() override { at.clear(); setLookAndFeel (nullptr); }
 
+    void openForShot (int i) { if (i == 3) showSettings (true); else showPage (i); }
     void paint (Graphics& g) override { g.fillAll (Look::get().panel); }
     void resized() override
     {
@@ -720,7 +682,6 @@ public:
     }
 
 private:
-    // the panel's drawing (sections, titles) lives in this component, so the whole panel scales as one
     struct Content : public Component
     {
         std::vector<std::pair<String, Rectangle<int>>> sections, labels;
@@ -730,7 +691,7 @@ private:
             g.fillAll (L.panel);
             g.setColour (L.text); g.setFont (uiFont (30.0f, 2)); g.drawText ("OBM-8", 20, 10, 140, 36, Justification::left);
             g.setColour (L.dim); g.setFont (uiFont (10.5f, 1));
-            g.drawText ("8 VOICE MULTI-TIMBRAL  -  OBERHEIM MATRIX-12 VOICES", 160, 22, 360, 14, Justification::left);
+            g.drawText ("12 VOICES  -  OBERHEIM MATRIX-12 CIRCUITS", 152, 22, 300, 14, Justification::left);
             for (auto& s : sections) {
                 g.setColour (L.section); g.fillRoundedRectangle (s.second.toFloat(), 6);
                 g.setColour (L.text); g.setFont (uiFont (12.0f, 2));
@@ -741,62 +702,50 @@ private:
         }
     } content;
 
-    void knob (Knob& k, const String& name, std::vector<Mark> m) { k.name = name; k.marks = std::move (m); content.addAndMakeVisible (k); }
-
-    // the knobs and switches of the zone being edited
-    void attachZone()
+    void knob (Knob& k, const String& name, std::vector<Mark> m, const String& id) { k.name = name; k.marks = std::move (m); content.addAndMakeVisible (k); at.slider (k, id); }
+    void word (Word& w, const String& id) { content.addAndMakeVisible (w); at.toggle (w, id); }
+    void buildPresetMenu()
     {
-        patchAtt.clear(); btnAtt.clear(); boxAtt.clear();
-        const int z = proc.editZone;
-        auto a = [&] (Slider& s, const String& id) { patchAtt.push_back (std::make_unique<AudioProcessorValueTreeState::SliderAttachment> (proc.apvts, zp (z, id.toRawUTF8()), s)); };
-        auto b = [&] (Button& s, const String& id) { s.setClickingTogglesState (true); btnAtt.push_back (std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (proc.apvts, zp (z, id.toRawUTF8()), s)); };
-        for (int o = 0; o < 3; ++o) {
-            const String O = "osc" + String (o + 1);
-            a (oRange[o], O + "rng"); a (oTune[o], O + "tune"); a (oPw[o], O + "pw"); a (oLvl[o], O + "lvl");
-            b (oSaw[o], O + "saw"); b (oTri[o], O + "tri"); b (oPul[o], O + "pul");
+        presets.clear (dontSendNotification);
+        String cat;
+        const auto& all = obpresets::list();
+        for (int i = 0; i < (int) all.size(); ++i) {
+            if (cat != all[(size_t) i].category) { cat = all[(size_t) i].category; presets.addSectionHeading (cat); }
+            presets.addItem (all[(size_t) i].name, i + 1);
         }
-        b (sync, "sync"); b (o3kb, "o3kb"); b (o3lo, "o3lo"); b (pink, "pink"); b (glon, "glon"); b (oscmod, "oscmod"); b (filtmod, "filtmod");
-        a (noise, "noise"); a (cut, "cut"); a (emph, "emph"); a (contour, "contour"); a (ktrk, "ktrk");
-        const char* fe[4] = { "fa", "fd", "fs", "fr" }; const char* ae[4] = { "aa", "ad", "as", "ar" };
-        for (int i = 0; i < 4; ++i) { a (fEnv[i], fe[i]); a (aEnv[i], ae[i]); }
-        a (glide, "glide"); a (modmix, "modmix"); a (modamt, "modamt"); a (vel, "vel"); a (vol, "vol"); a (bend, "bend"); a (drift, "drift");
-        boxAtt.push_back (std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, zp (z, "mode"), mode));
-        for (int i = 0; i < obm::kZones; ++i) zoneKey[i].setToggleState (i == z, dontSendNotification);
-        content.repaint();
     }
-    void editZone (int z) { proc.editZone = z; attachZone(); }
 
     void layout()
     {
         auto& S = content.sections; S.clear(); auto& Lb = content.labels; Lb.clear();
         const int pad = 10, R = 107, head = 24;
-        // header
-        int x = 524;
-        for (int z = 0; z < obm::kZones; ++z) { zoneKey[z].setBounds (x, 16, 58, 24); x += 58; }
-        presets.setBounds (x + 8, 16, 122, 24);
-        zoomOut.setBounds (kW - 180, 16, 20, 24); zoomPct.setBounds (kW - 160, 16, 44, 24); zoomIn.setBounds (kW - 116, 16, 20, 24);
-        settingsKey.setBounds (kW - 92, 16, 82, 24);
+        // header: page keys, presets, capacitors, zoom, settings
+        int x = 500;
+        const int kw[3] = { 64, 70, 44 };
+        for (int i = 0; i < 3; ++i) { pageKey[i].setBounds (x, 16, kw[i], 24); x += kw[i] + 6; }
+        presets.setBounds (x + 14, 16, 220, 24); x += 244;
+        Lb.push_back ({ "CAPS", { x + 4, 21, 40, 14 } }); caps.setBounds (x + 46, 16, 118, 24);
+        zoomOut.setBounds (kW - 226, 16, 22, 24); zoomPct.setBounds (kW - 202, 16, 46, 24); zoomIn.setBounds (kW - 154, 16, 22, 24);
+        settingsKey.setBounds (kW - 116, 16, 96, 24);
 
         const int top = 52;
-        // OSCILLATORS: a row per oscillator (range, frequency, pulse width, level, waves)
-        Rectangle<int> osc (pad, top, 556, 3 * R + head + 4); S.push_back ({ "OSCILLATORS  -  MIXER", osc });
-        const int cw = 92;
+        Rectangle<int> osc (pad, top, 646, 3 * R + head + 4); S.push_back ({ "OSCILLATORS  -  MIXER", osc });
+        const int cw = 114;
         for (int o = 0; o < 3; ++o) {
             const int y = top + head + o * R;
             Knob* ks[4] = { &oRange[o], &oTune[o], &oPw[o], &oLvl[o] };
             for (int i = 0; i < 4; ++i) ks[i]->setBounds (osc.getX() + 4 + i * cw, y, cw, R);
-            const int bx = osc.getX() + 4 + 4 * cw + 8;
-            Lb.push_back ({ "OSC " + String (o + 1), { bx, y + 6, 150, 14 } });
-            oSaw[o].setBounds (bx, y + 26, 46, 22); oTri[o].setBounds (bx + 48, y + 26, 42, 22); oPul[o].setBounds (bx + 92, y + 26, 56, 22);
-            if (o == 1) sync.setBounds (bx + 35, y + 58, 80, 22);
-            if (o == 2) { o3kb.setBounds (bx + 4, y + 58, 96, 22); o3lo.setBounds (bx + 104, y + 58, 40, 22); }
+            const int bx = osc.getX() + 4 + 4 * cw + 14;
+            Lb.push_back ({ "OSC " + String (o + 1), { bx, y + 6, 156, 14 } });
+            oSaw[o].setBounds (bx + 2, y + 26, 46, 22); oTri[o].setBounds (bx + 52, y + 26, 42, 22); oPul[o].setBounds (bx + 98, y + 26, 56, 22);
+            if (o == 1) sync.setBounds (bx + 38, y + 58, 80, 22);
+            if (o == 2) { o3kb.setBounds (bx + 6, y + 58, 96, 22); o3lo.setBounds (bx + 106, y + 58, 40, 22); }
         }
-        // FILTER and the two CONTOURS: three rows, same height as the oscillator rows
         Rectangle<int> fl (osc.getRight() + pad, top, kW - osc.getRight() - 2 * pad, 3 * R + head + 4); S.push_back ({ "FILTER  -  CONTOURS", fl });
         const int fw = (fl.getWidth() - 8) / 6;
         auto cell = [&] (int c, int r) { return Rectangle<int> (fl.getX() + 4 + c * fw, top + head + r * R, fw, R); };
         Lb.push_back ({ "MODE", cell (0, 0).withHeight (40).translated (0, 18) });
-        mode.setBounds (cell (0, 0).getCentreX() - 40, cell (0, 0).getY() + 44, 80, 24);
+        mode.setBounds (cell (0, 0).getCentreX() - 42, cell (0, 0).getY() + 44, 84, 24);
         Knob* f1[4] = { &cut, &emph, &contour, &ktrk };
         for (int i = 0; i < 4; ++i) f1[i]->setBounds (cell (i + 1, 0));
         drift.setBounds (cell (5, 0));
@@ -804,77 +753,87 @@ private:
         Lb.push_back ({ "LOUDNESS CONTOUR", cell (0, 2).reduced (6, 30) });
         for (int i = 0; i < 4; ++i) { fEnv[i].setBounds (cell (i + 1, 1)); aEnv[i].setBounds (cell (i + 1, 2)); }
         vel.setBounds (cell (5, 1)); vol.setBounds (cell (5, 2));
-        // MODULATION and OUTPUT
-        Rectangle<int> mod (pad, osc.getBottom() + pad, kW - 2 * pad, R + head + 2); S.push_back ({ "MODULATION  -  OUTPUT", mod });
-        // knob columns and narrower switch columns, spread over the whole width
-        const int bwid = 96, kwid = (mod.getWidth() - 8 - 3 * bwid) / 6, my = mod.getY() + head - 2;
+        // MODULATION and OUTPUT: the MOD MIX source menu under its knob, SPEED next to it
+        Rectangle<int> mod (pad, osc.getBottom() + pad, kW - 2 * pad, R + head + 28); S.push_back ({ "MODULATION  -  OUTPUT", mod });
+        const int bwid = 96, kwid = (mod.getWidth() - 8 - 3 * bwid) / 8, my = mod.getY() + head - 2;
         int mx = mod.getX() + 4;
         auto kc = [&] (Knob& k) { k.setBounds (mx, my, kwid, R); mx += kwid; };
-        auto bc = [&] (Button& a, Button* b) { const int cx = mx + bwid / 2; if (b) { a.setBounds (cx - 45, my + 28, 90, 22); b->setBounds (cx - 45, my + 58, 90, 22); } else a.setBounds (cx - 45, my + 43, 90, 22); mx += bwid; };
-        kc (modmix); kc (modamt); bc (oscmod, &filtmod); kc (glide); bc (glon, nullptr); kc (noise); bc (pink, nullptr); kc (bend); kc (master);
-        // ZONES and VOICES
-        Rectangle<int> zr (pad, mod.getBottom() + pad, 556, kH - mod.getBottom() - 2 * pad); S.push_back ({ "ZONES", zr });
-        const int zw = (zr.getWidth() - 16) / 6;
-        for (int z = 0; z < obm::kZones; ++z) {
-            const int zx = zr.getX() + 8 + z * zw, y = zr.getY() + 24;
-            Lb.push_back ({ String (z + 1), { zx, y, zw, 12 } });
-            zOn[z].setBounds (zx + zw / 2 - 20, y + 14, 40, 20);
-            zCh[z].setBounds (zx + 4, y + 38, zw - 8, 22);
-            zLo[z].setBounds (zx + 4, y + 64, (zw - 12) / 2, 22); zHi[z].setBounds (zx + 8 + (zw - 12) / 2, y + 64, (zw - 12) / 2, 22);
-            zAs[z].setBounds (zx + 4, y + 90, zw - 8, 22);
-        }
-        Rectangle<int> vr (zr.getRight() + pad, zr.getY(), kW - zr.getRight() - 2 * pad, zr.getHeight()); S.push_back ({ "VOICES  -  ZONE AND PAN", vr });
-        const int vw = (vr.getWidth() - 8) / obm::kVoices;
-        for (int v = 0; v < obm::kVoices; ++v) {
-            const int vx = vr.getX() + 4 + v * vw;
-            vZone[v].setBounds (vx + 3, vr.getY() + 24, vw - 6, 22);
-            vPan[v].setBounds (vx, vr.getY() + 48, vw, vr.getHeight() - 50);
-            vPan[v].led = &lights[v];
-        }
-        // one size for every main knob, one for the pan knobs
-        std::vector<Knob*> all { &cut, &emph, &contour, &ktrk, &noise, &glide, &vel, &modmix, &modamt, &bend, &drift, &vol, &master };
+        auto bc = [&] (Button& a, Button* b) { const int cx = mx + bwid / 2; if (b) { a.setBounds (cx - 45, my + 30, 90, 22); b->setBounds (cx - 45, my + 60, 90, 22); } else a.setBounds (cx - 45, my + 45, 90, 22); mx += bwid; };
+        modWave.setBounds (mx + kwid / 2 - 52, my + R + 2, 104, 24);
+        kc (modmix); kc (modspeed); kc (modamt); bc (oscmod, &filtmod); kc (glide); bc (glon, nullptr); kc (noise); bc (pink, nullptr); kc (bend); kc (spread); kc (master);
+        // EFFECTS
+        const int fy = mod.getBottom() + pad, fh = kH - fy - pad, slot = (kW - 2 * pad - 2 * pad) / 14;
+        Rectangle<int> fxr[3] = { { pad, fy, slot * 5, fh }, { pad + slot * 5 + pad, fy, slot * 4, fh }, { pad + slot * 9 + 2 * pad, fy, kW - 3 * pad - slot * 9 - pad, fh } };
+        S.push_back ({ "CHORUS  -  FLANGER", fxr[0] }); S.push_back ({ "DELAY", fxr[1] }); S.push_back ({ "REVERB", fxr[2] });
+        fxOn[0].setBounds (fxr[0].getRight() - 158, fy + 3, 40, 20); fxType.setBounds (fxr[0].getRight() - 112, fy + 3, 104, 20);
+        fxOn[1].setBounds (fxr[1].getRight() - 186, fy + 3, 40, 20); dlSync.setBounds (fxr[1].getRight() - 142, fy + 3, 50, 20); dlPing.setBounds (fxr[1].getRight() - 88, fy + 3, 80, 20);
+        fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20);
+        auto row = [&] (Rectangle<int> r, std::initializer_list<Knob*> ks) {
+            const int n = (int) ks.size(), w = (r.getWidth() - 8) / n; int i = 0;
+            for (auto* k : ks) k->setBounds (r.getX() + 4 + i++ * w, r.getY() + head, w, r.getHeight() - head - 4);
+        };
+        row (fxr[0], { &chRate, &chDepth, &chDelay, &chMix });
+        row (fxr[0], { &flRate, &flDepth, &flManual, &flFb, &flMix });
+        row (fxr[1], { &dlTime, &dlFb, &dlTone, &dlMix }); dlDiv.setBounds (dlTime.getBounds());
+        row (fxr[2], { &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix });
+        // one size for the panel knobs, one for the effect knobs
+        std::vector<Knob*> all { &cut, &emph, &contour, &ktrk, &noise, &glide, &vel, &modmix, &modspeed, &modamt, &bend, &drift, &vol, &spread, &master };
         for (int o = 0; o < 3; ++o) for (auto* k : { &oRange[o], &oTune[o], &oPw[o], &oLvl[o] }) all.push_back (k);
         for (int i = 0; i < 4; ++i) { all.push_back (&fEnv[i]); all.push_back (&aEnv[i]); }
         equalise (all);
-        std::vector<Knob*> pans; for (auto& k : vPan) pans.push_back (&k);
-        equalise (pans);
+        equalise ({ &chRate, &chDepth, &chDelay, &chMix, &flRate, &flDepth, &flManual, &flFb, &flMix, &dlTime, &dlDiv, &dlFb, &dlTone, &dlMix, &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix });
+        Page* pages[3] = { &zonesPage, &matrixPage, &arpPage };
+        for (auto* pg : pages) pg->setBounds (0, 0, kW, kH);
+        updateVisibility();
         content.repaint();
     }
-    static void equalise (const std::vector<Knob*>& ks)
+    void updateVisibility()
     {
-        float D = 1e9f; for (auto* k : ks) { k->forceD = 0; D = jmin (D, k->naturalD()); }
-        for (auto* k : ks) { k->forceD = D; k->repaint(); }
+        const bool fl = (int) proc.apvts.getRawParameterValue ("fxmodtype")->load() == 1;
+        for (auto* k : { &chRate, &chDepth, &chDelay, &chMix }) k->setVisible (! fl);
+        for (auto* k : { &flRate, &flDepth, &flManual, &flFb, &flMix }) k->setVisible (fl);
+        const bool sy = proc.apvts.getRawParameterValue ("dlsync")->load() > 0.5f;
+        dlDiv.setVisible (sy); dlTime.setVisible (! sy);
+        shownFl = fl; shownSync = sy;
     }
-
-    void showSettings (bool on) { settings.setVisible (on); settingsKey.setToggleState (on, dontSendNotification); if (on) { settings.refresh(); settings.toFront (true); } }
+    void showPage (int i)
+    {
+        Page* pages[3] = { &zonesPage, &matrixPage, &arpPage };
+        openPage = i;
+        for (int k = 0; k < 3; ++k) { pages[k]->setVisible (k == i); pageKey[k].setToggleState (k == i, dontSendNotification); }
+        if (i >= 0) { pages[i]->toFront (false); for (int k = 0; k < 3; ++k) pageKey[k].toFront (false); showSettings (false); }
+    }
+    void showSettings (bool on) { settings.setVisible (on); settingsKey.setToggleState (on, dontSendNotification); if (on) { showPage (-1); settings.refresh(); settings.toFront (true); } }
     void repaintAll() { layout(); content.repaint(); for (auto* c : content.getChildren()) c->repaint(); repaint(); }
     void setScale (float s) { s = jlimit (0.6f, 2.0f, std::round (s * 10.0f) / 10.0f); setSize ((int) std::round (kW * s), (int) std::round (kH * s)); }
     void timerCallback() override
     {
-        if (proc.editZone != shownZone) { shownZone = proc.editZone; attachZone(); }
-        bool any = false;
-        for (int v = 0; v < obm::kVoices; ++v) { const float a = proc.activity[v].load(); if (std::abs (a - lights[v]) > 0.01f) { lights[v] = a; any = true; } }
-        if (any) for (auto& k : vPan) k.repaint();
+        const bool fl = (int) proc.apvts.getRawParameterValue ("fxmodtype")->load() == 1, sy = proc.apvts.getRawParameterValue ("dlsync")->load() > 0.5f;
+        if (fl != shownFl || sy != shownSync) updateVisibility();
+        const String pn = proc.presetName.isEmpty() ? "PRESETS" : proc.presetName;
+        if (presets.getTextWhenNothingSelected() != pn) { presets.setTextWhenNothingSelected (pn); presets.repaint(); }
+        if (zonesPage.isVisible()) {
+            bool any = false;
+            for (int v = 0; v < obm::kVoices; ++v) { const float a = proc.activity[v].load(); if (std::abs (a - zonesPage.lights[v]) > 0.01f) { zonesPage.lights[v] = a; any = true; } }
+            int sum = 0; for (int z = 0; z < obm::kZones; ++z) sum = sum * 13 + proc.voiceCount (z);
+            if (any || sum != shownCounts) { shownCounts = sum; zonesPage.repaint(); }
+        }
     }
 
     OBProcessor& proc;
     BoxLnF lnf;
-    Word zoneKey[obm::kZones], settingsKey, zoomOut, zoomIn, zoomPct;
-    Box presets, mode;
-    Knob oRange[3], oTune[3], oPw[3], oLvl[3], noise, cut, emph, contour, ktrk, fEnv[4], aEnv[4], glide, modmix, modamt, vel, vol, bend, drift, master, vPan[obm::kVoices];
-    Word oSaw[3], oTri[3], oPul[3], sync, o3kb, o3lo, pink, glon, oscmod, filtmod;
-    Word zOn[obm::kZones]; Box zCh[obm::kZones], zAs[obm::kZones], vZone[obm::kVoices]; KeyBox zLo[obm::kZones], zHi[obm::kZones];
-    std::vector<std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment>> patchAtt;
-    std::vector<std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment>> btnAtt;
-    std::vector<std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment>> boxAtt;
-    std::unique_ptr<AudioProcessorValueTreeState::ButtonAttachment> zOnAtt[obm::kZones];
-    std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> zChAtt[obm::kZones], zAsAtt[obm::kZones], vZoneAtt[obm::kVoices];
-    std::unique_ptr<AudioProcessorValueTreeState::SliderAttachment> zLoAtt[obm::kZones], zHiAtt[obm::kZones], vPanAtt[obm::kVoices], masterAtt;
+    Attach at;
+    Word pageKey[3], settingsKey, zoomOut, zoomIn, zoomPct;
+    Box presets, mode, modWave, caps, fxType;
+    Knob oRange[3], oTune[3], oPw[3], oLvl[3], noise, cut, emph, contour, ktrk, fEnv[4], aEnv[4], glide, modmix, modspeed, modamt, vel, vol, bend, drift, spread, master;
+    Knob chRate, chDepth, chDelay, chMix, flRate, flDepth, flManual, flFb, flMix, dlTime, dlDiv, dlFb, dlTone, dlMix, rvDecay, rvSize, rvPre, rvDamp, rvMix;
+    Word oSaw[3], oTri[3], oPul[3], sync, o3kb, o3lo, pink, glon, oscmod, filtmod, fxOn[3], dlSync, dlPing;
+    ZonesPage zonesPage; MatrixPage matrixPage; ArpPage arpPage;
     SettingsPage settings;
     std::unique_ptr<TooltipWindow> tooltips;
-    Rectangle<int> fEnvLabel, zoneHead;
-    float scale = 1.0f, lights[obm::kVoices] {};
-    int shownZone = 0;
+    float scale = 1.0f;
+    int openPage = -1, shownCounts = -1;
+    bool shownFl = false, shownSync = false;
 };
 
 AudioProcessorEditor* OBProcessor::createEditor() { return new OBEditor (*this); }
