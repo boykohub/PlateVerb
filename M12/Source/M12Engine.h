@@ -11,6 +11,9 @@
 #include <cstring>
 #include <string>
 
+#ifndef M12_VCA_ASYM
+ #define M12_VCA_ASYM 0.03
+#endif
 namespace m12 {
 
 using m12dsp::ftanh; using m12dsp::stageSat; using m12dsp::Rng; using m12dsp::Adaa;
@@ -148,7 +151,36 @@ inline std::vector<Patch> decodeFile (const uint8_t* d, size_t n)
 
 // ------------------------------------------------------------------ value tables (0..63 front-panel values)
 inline double envTime (double v) { v = std::clamp (v, 0.0, 63.0); return v <= 0.0 ? 0.0005 : 0.002 * std::exp (v * 0.13); }   // 2 ms ... 7 s
-inline double lfoHz (double v) { return 0.05 * std::exp2 (std::clamp (v, 0.0, 63.0) / 7.0); }                                // 0.05 ... 26 Hz
+#ifndef M12_VCF_TRACK
+ #define M12_VCF_TRACK 1.0
+#endif
+#ifndef M12_VCF_PIVOT
+ #define M12_VCF_PIVOT 48.0
+#endif
+#ifndef M12_LFO_STEP
+ #define M12_LFO_STEP 8.8
+#endif
+#ifndef M12_PITCH_P
+ #define M12_PITCH_P 4.0
+#endif
+#ifndef M12_PITCH_K
+ #define M12_PITCH_K 12.8
+#endif
+#ifndef M12_PW_P
+ #define M12_PW_P 4.0
+#endif
+// LFO rate, fitted to the hardware demo: speed 40 ~ 2 Hz, 49 ~ 4 Hz (0.08 ... 12 Hz)
+inline double lfoHz (double v) { return 0.084 * std::exp2 (std::clamp (v, 0.0, 63.0) / M12_LFO_STEP); }
+// Matrix amount response on the VCO pitch and pulse-width destinations. Measured on the hardware demo:
+// LFO amount 20 gives ~0.14 semitone of vibrato, envelope amount ~62 sweeps a tom by about an octave,
+// so the response is strongly curved (fine control at small amounts). Keyboard and lag (tracking) stay linear.
+inline double amountFor (const ModE& m)
+{
+    const bool pitch = m.dst == 0 || m.dst == 3, pw = m.dst == 1 || m.dst == 4;
+    if ((! pitch && ! pw) || m.src == 0 || m.src == 1) return m.amt;
+    const double a = std::abs (m.amt) / 63.0, sg = m.amt < 0 ? -1.0 : 1.0;
+    return pitch ? sg * M12_PITCH_K * std::pow (a, M12_PITCH_P) : sg * 63.0 * std::pow (a, M12_PW_P);
+}
 inline double lagTime (double v) { v = std::clamp (v, 0.0, 63.0); return v <= 0.0 ? 0.0 : 30.0 * std::exp2 ((v - 63.0) / 5.0); } // s per octave (linear)
 
 // ------------------------------------------------------------------ global performance state of a zone (its MIDI channel)
@@ -185,13 +217,13 @@ struct Voice
     double cP1 = 60, cP2 = 60, cPw1 = .5, cPw2 = .5, cV1 = 1, cV2 = 1, cF = 60, cR = 0, cA1 = 1, cA2 = 0, cFm = 0;
     double tP1 = 60, tP2 = 60, tPw1 = .5, tPw2 = .5, tV1 = 1, tV2 = 1, tF = 60, tR = 0, tA1 = 1, tA2 = 0, tFm = 0;
     // audio state
-    m12dsp::Osc o1, o2; Cem3372 flt; Rng rng; double capS = 0, vcaState = 0;
+    m12dsp::Osc o1, o2; Cem3372 flt; Rng rng; double capS = 0, vcaState = 0, inCap = 0;
     double drift[2] {}, driftT[2] {}, offs[3] {}; int driftCount = 0;
     int inner = 0; double dt1 = 0, dt2 = 0, dInc1 = 0, dInc2 = 0, G = .1, GInc = 0, ig = .9, igInc = 0, id = 1, idInc = 0, k = 0;
     double pw1 = .5, pw2 = .5, v1 = 1, v2 = 1, a = 0, aInc = 0, fmd = 0;
     float gL = 0, gR = 0;
     const float* mix = networkMix (3);
-    bool silent = true; int silentCount = 0;
+    bool silent = true; int silentCount = 0; double capIn = 0.0004, capOut = 0.0003;
 
     void init (uint32_t seed, int i)
     {
@@ -221,7 +253,7 @@ struct Voice
         }
         if (! wasActive) {
             silent = false; silentCount = 0; ctlClock = 1e9;        // control step at once
-            lagInit = false; flt.reset(); capS = 0; inner = 0; first = true;
+            lagInit = false; flt.reset(); capS = 0; inCap = 0; inner = 0; first = true; primeCap = true;
         }
     }
     void release (float rv)
@@ -230,7 +262,7 @@ struct Voice
         for (auto& e : env) e.gate = false;
     }
     void kill() { silent = true; for (auto& e : env) { e.st = 0; e.v = 0; } }
-    bool first = true;
+    bool first = true, primeCap = true;
 
     void trigEnv (int e, const EnvP& ep)
     {
@@ -252,7 +284,7 @@ struct Voice
             for (auto& v : D) v = 0;
             for (const auto& m : p.mod) {
                 if (! m.used()) continue;
-                double v = m.amt * S[m.src];                           // in the destination's own units (semitones on VCO / VCF)
+                double v = amountFor (m) * S[m.src];                   // in the destination's own units (semitones on VCO / VCF)
                 if (m.q) v = std::round (v);                            // quantize: whole steps
                 D[m.dst] += v;
             }
@@ -346,10 +378,10 @@ struct Voice
         // the 12 fixed routings and the audio-side targets
         const double bend = c.lev1 * g.bendSemis, vibS = g.vib;
         // KEYBD adds the key (VCOs from the bottom C of the keyboard, the VCF from MIDI note 0); LAG replaces it
-        auto track = [&] (int flags, double keyRef) {
+        auto track = [&] (int flags, double keyRef, double slope = 1.0) {
             double v = 0;
-            if (flags & MF_LAG) v += lagOut * 63.0 + 36.0 - keyRef;
-            else if (flags & MF_KEYB) v += pitchNote - keyRef;
+            const double key = (flags & MF_LAG) ? lagOut * 63.0 + 36.0 : pitchNote;
+            if (flags & (MF_LAG | MF_KEYB)) v += M12_VCF_PIVOT + slope * (key - M12_VCF_PIVOT) - keyRef;
             if (flags & MF_LEV1) v += bend;
             if (flags & MF_VIB) v += vibS;
             return v;
@@ -362,7 +394,7 @@ struct Voice
             const double vol = std::clamp (vp.vol + D[o * 3 + 2], 0.0, 63.0) / 63.0;
             (o == 0 ? tP1 : tP2) = semi; (o == 0 ? tPw1 : tPw2) = std::clamp (1.0 - pw / 63.0, 0.02, 0.98); (o == 0 ? tV1 : tV2) = vol;
         }
-        tF = 12.0 + std::clamp (p.vcfFreq + D[6] + track (p.vcfMod, 0.0), -24.0, 140.0);  // VCF FREQ: one semitone per step, 0 = C0 (16 Hz) before tracking
+        tF = 12.0 + std::clamp (p.vcfFreq + D[6] + track (p.vcfMod, 0.0, M12_VCF_TRACK), -24.0, 140.0);  // VCF FREQ: one semitone per step, 0 = C0 (16 Hz) before tracking
         tR = std::clamp (p.vcfRes + D[7], 0.0, 63.0) / 63.0;
         tA1 = std::clamp (p.vca1 + D[8], 0.0, 63.0) / 63.0;
         tA2 = std::clamp (p.vca2 + D[9], 0.0, 63.0) / 63.0;
@@ -389,6 +421,7 @@ struct Voice
         const bool fmVco = p.fmDest == 0;
         const double ctlDt = g.ctlPeriod;
         const double vcaDrive = g.vcaType == 1 ? 0.9 : 0.4;
+        capIn = 1.0 - std::exp (-2.0 * kPi * 12.0 / g.fs); capOut = 1.0 - std::exp (-2.0 * kPi * 8.0 / g.fs);
         for (int i = 0; i < n; ++i) {
             // the voice processor: a new set of values every ctlPeriod
             ctlClock += 1.0 / g.fs;
@@ -415,6 +448,23 @@ struct Voice
                 gL = (float) std::cos (an); gR = (float) std::sin (an);
             }
             --inner;
+            // a voice coming out of silence: on the hardware the VCOs and the filter run all the time and only the VCAs
+            // close, so the filter is already settled when the note starts. Run them ~25 ms ahead (output discarded)
+            // so the note does not begin with the filter's own start-up transient (a low thump through a closed filter)
+            if (primeCap) {
+                primeCap = false;
+                auto dc = [] (int w, double pw) { return (w & m12dsp::WPulse) ? m12dsp::Osc::kPul * (2.0 * pw - 1.0) : 0.0; };
+                inCap = (v1 * (sw1 ? dc (sw1, pw1) : 0.0) + v2 * (noise2 ? 0.0 : dc (sw2, pw2))) * 0.55;
+                const int pre = (int) (0.025 * g.fs);
+                for (int j = 0; j < pre; ++j) {
+                    const float q1 = sw1 ? o1.tick (dt1, pw1, sw1, -1.0) : (o1.tick (dt1, pw1, m12dsp::WSaw, -1.0), 0.0f);
+                    const float q2 = noise2 ? (o2.tick (dt2, pw2, m12dsp::WSaw, -1.0), rng.next()) : (sw2 ? o2.tick (dt2, pw2, sw2, sync ? o1.wrapFrac : -1.0)
+                                                                                                      : (o2.tick (dt2, pw2, m12dsp::WSaw, sync ? o1.wrapFrac : -1.0), 0.0f));
+                    double xq = (v1 * q1 + v2 * q2) * 0.55;
+                    inCap += (xq - inCap) * capIn; xq -= inCap;
+                    flt.process ((float) xq, (float) G, (float) ig, (float) k, (float) id, mix);
+                }
+            }
             dt1 += dInc1; dt2 += dInc2; G += GInc; ig += igInc; id += idInc; this->a += aInc;
             // dynamic FM: the VCO 2 triangle through the multiplying DAC into VCO 1's linear FM input or the VCF
             const double tri2 = o2.phase < 0.5 ? 4 * o2.phase - 1 : 3 - 4 * o2.phase;
@@ -424,7 +474,10 @@ struct Voice
             const float s2 = noise2 ? (o2.tick (dt2, pw2, m12dsp::WSaw, -1.0), rng.next()) : (sw2 ? o2.tick (dt2, pw2, sw2, sync ? o1.wrapFrac : -1.0)
                                                                                               : (o2.tick (dt2, pw2, m12dsp::WSaw, sync ? o1.wrapFrac : -1.0), 0.0f));
             // CEM3372 two-channel mixer into the filter
-            const double x = (v1 * s1 + v2 * s2) * 0.55 + 2e-4 * rng.next();      // + the circuit's noise floor (lets a resonant filter start)
+            double x = (v1 * s1 + v2 * s2) * 0.55 + 2e-4 * rng.next();      // + the circuit's noise floor (lets a resonant filter start)
+            // the coupling capacitor into the CEM3372: a pulse wave's DC (narrow widths) never reaches the VCA, so the
+            // envelopes cannot turn it into a sub-bass thump; the bass stays clean and round
+            inCap += (x - inCap) * capIn; x -= inCap;
             double Gm = G, igm = ig, idm = id;
             if (! fmVco && fmd > 0) {                       // FM into the VCF's exponential frequency input
                 const double gg = std::min (G / (1 - G) * std::exp2 (fmd * 4.0 * tri2), 8.0);
@@ -433,8 +486,8 @@ struct Voice
             const double y = flt.process ((float) x, (float) Gm, (float) igm, (float) k, (float) idm, mix);
             // VCA 1 (in the CEM3372) and VCA 2: OTA soft at high level; ECO 601 lowered the final VCA's distortion
             double v = y * this->a;
-            v = ftanh (v * vcaDrive + 0.03 * v * v) / vcaDrive;
-            capS += (v - capS) * 0.00006;                 // output coupling
+            v = ftanh (v * vcaDrive + M12_VCA_ASYM * v * v) / vcaDrive;
+            capS += (v - capS) * capOut;                  // output coupling
             v -= capS;
             L[i] += (float) v * gL; R[i] += (float) v * gR;
         }

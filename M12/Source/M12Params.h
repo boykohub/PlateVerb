@@ -155,7 +155,7 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
         bln (M + "q", N + "Quantize", false); chc (M + "dst", N + "Destination", dsts, dd);
     }
     // ---- master
-    itg ("vibspd", "Vibrato Speed", 0, 63, 40);
+    itg ("vibspd", "Vibrato Speed", 0, 63, 50);
     chc ("vibwav", "Vibrato Wave", { "TRIANGLE", "UP SAW", "DOWN SAW", "SQUARE", "RANDOM", "NOISE" }, 0);
     itg ("vibamp", "Vibrato Amp", 0, 63, 0); itg ("viblev", "Vibrato by Lever 2", -63, 63, 40);
     itg ("bendrng", "Lever 1 Bend Range", 1, 12, 2); itg ("transp", "Master Transpose", -36, 24, 0);

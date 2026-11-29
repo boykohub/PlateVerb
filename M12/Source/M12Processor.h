@@ -9,6 +9,22 @@
 
 //==============================================================================
 // output characters (the OUTPUT knob drives the stage; right-click picks the character)
+// a biquad (RBJ low-pass)
+struct BQ
+{
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    void lowpass (double fs, double f, double q)
+    {
+        const double w = 2 * m12::kPi * std::min (f, fs * 0.49) / fs, c = std::cos (w), al = std::sin (w) / (2 * q), a0 = 1 + al;
+        b0 = (1 - c) / 2 / a0; b1 = (1 - c) / a0; b2 = b0; a1 = -2 * c / a0; a2 = (1 - al) / a0;
+    }
+    void reset() { z1 = z2 = 0; }
+    inline double process (double x) { const double y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; return y; }
+};
+#ifndef M12_VOICE_LP
+ #define M12_VOICE_LP 6500.0
+#endif
+
 // op-amp stages are linear until they come near the rails, then bend into them
 inline double rail (double x, double r)
 {
@@ -155,8 +171,9 @@ public:
         // the summing bus (TL07x) and its coupling capacitors, at the voice rate
         const int n2 = (int) up.getNumSamples();
         for (int i = 0; i < n2; ++i) {
-            L2[i] = (float) busCap[0].process (rail (L2[i] * 0.45, 2.0));
-            R2[i] = (float) busCap[1].process (rail (R2[i] * 0.45, 2.0));
+            const double l = voiceLp[0].process (L2[i]), r = voiceLp[1].process (R2[i]);
+            L2[i] = (float) fold[0][1].process (fold[0][0].process (busCap[0].process (rail (l * 0.45, 2.0))));
+            R2[i] = (float) fold[1][1].process (fold[1][0].process (busCap[1].process (rail (r * 0.45, 2.0))));
         }
         os->processSamplesDown (block);
         float* L = buf.getWritePointer (0); float* R = buf.getWritePointer (1);
@@ -286,6 +303,13 @@ private:
         glob.fs = fsHost * osf;
         for (auto& v : voices) { v.kill(); v.note = -1; v.zone = -1; v.flt.reset(); }
         for (auto& c : busCap) { c.set (fsHost * osf, m12dsp::CapStock); c.reset(); }
+        // the voice output's RC networks (the hardware's softer top), then a steep 19.5 kHz low-pass so nothing
+        // between 20 and 24 kHz folds back when the 4x signal is brought down to the host rate
+        for (int c = 0; c < 2; ++c) {
+            voiceLp[c].lowpass (fsHost * osf, M12_VOICE_LP, 0.55); voiceLp[c].reset();
+            fold[c][0].lowpass (fsHost * osf, std::min (19500.0, fsHost * 0.42), 0.5412); fold[c][1].lowpass (fsHost * osf, std::min (19500.0, fsHost * 0.42), 1.3066);
+            fold[c][0].reset(); fold[c][1].reset();
+        }
         setLatencySamples ((int) std::round (os->getLatencyInSamples()));
     }
 
@@ -503,6 +527,6 @@ private:
     std::unique_ptr<dsp::Oversampling<float>> os;
     SmoothedValue<float, ValueSmoothingTypes::Multiplicative> masterSm { 1.0f }, driveSm { 1.0f };
     OutStage out;
-    m12dsp::Cap busCap[2];
+    m12dsp::Cap busCap[2]; BQ voiceLp[2], fold[2][2];
     m12dsp::ChorusFlanger chorus; m12dsp::Delay delay; m12dsp::Reverb reverb;
 };
