@@ -1418,6 +1418,9 @@ public:
         out.setBounds (r.getX(), k0 + kAll / 4 - (cmp ? 0 : 8), r.getWidth(), kAll / 2);
         if (cmp) { flexEqualise ({ &inGain, &out }); flexEqualise ({ &cHpf, &cFreq[0], &cFreq[1], &cFreq[2], &cFreq[3] }); }
         else flexEqualise ({ &inGain, &hpf, &lpf, &freq[0], &freq[1], &freq[2], &freq[3], &gain[0], &gain[1], &gain[2], &gain[3], &out });
+        if (! cmp)                                             // the same size as the compressor's knobs (the biggest in the plugin)
+            for (auto* k : std::initializer_list<Slider*> { &inGain, &hpf, &lpf, &freq[0], &freq[1], &freq[2], &freq[3], &gain[0], &gain[1], &gain[2], &gain[3], &out })
+                { flexInfo()[k].forceD = jmax (flexInfo()[k].forceD, 55.6f); k->repaint(); }
         btn (eqIn, r);
         eqIn.setButtonText (cmp ? "EQ IN" : "EQ");
         if (! cmp) captions.push_back ({ "EQ IN", { r.getX(), r.getY() + btnY - 16, r.getWidth(), 12 } });
@@ -1464,7 +1467,7 @@ public:
 class DynPanel : public ModulePanel, private Timer
 {
 public:
-    static constexpr int kW = 444;
+    static constexpr int kW = 549;                 // five columns of 105 px: every knob full size
     std::function<void()> onGateOrder;                   // flip gate before / after the compressor
     std::function<bool()> gateFirst;
     // drag the panel by its top strip to the other side of the EQ
@@ -1507,38 +1510,38 @@ public:
         knob (drvK, ids::cDrive, grey, false, num);
         drvK.setTooltip ("Clean input gain into the compressor (first in its chain)");
         // 2254: original controls + attack knob (5 ms = the original), make-up gain = the 2254's own (modelled)
-        concentric (kThr, kRatio, ids::kThr, ids::kRatio, blue, dark, true, true, [] (double v) { return signedDb (n1081::compThrDbu ((int) std::round (v))) + " dBu"; });
+        knob (kThr, ids::kThr, blue, true, [] (double v) { return signedDb (n1081::compThrDbu ((int) std::round (v))) + " dBu"; });
+        knob (kRatio, ids::kRatio, dark, true, [] (double v) { const char* t[5] = { "1.5:1", "2:1", "3:1", "4:1", "6:1" }; return String (t[jlimit (0, 4, (int) std::round (v))]); });
         knob (kAtkK, ids::kAtk, grey, false, [] (double v) { return timeText (v); });
         kAtkK.setTooltip ("Attack. The original 2254 is fixed at 5 ms (double-click); FAST makes it 30 % of this");
         knob (kRec, ids::kRec, grey, true, [] (double v) { const char* t[4] = { "400 ms", "800 ms", "1.5 s", "AUTO" }; return String (t[jlimit (0, 3, (int) std::round (v))]); });
         kRec.setTooltip ("Release (the 2254's recovery switch): 400 ms, 800 ms, 1.5 s or AUTO");
         knob (kGain, ids::kGain, grey, true, [] (double v) { return signedDb (n1081::compGainDb ((int) std::round (v))) + " dB"; });
         kGain.setTooltip ("Make-up gain: the 2254's class A amplifier and output transformer (modelled), 0 ... +20 dB");
-        concentric (kLim, kLimRec, ids::kLimLvl, ids::kLimRec, grey, dark, true, true, [] (double v) { return signedDb (n1081::limThrDbu ((int) std::round (v))) + " dBu"; });
-        kLim.setTooltip ("Limiter level in dBu (outer) / limiter recovery (inner)");
+        knob (kLim, ids::kLimLvl, grey, true, [] (double v) { return signedDb (n1081::limThrDbu ((int) std::round (v))) + " dBu"; });
+        kLim.setTooltip ("Limiter level in dBu");
+        knob (kLimRec, ids::kLimRec, dark, true, [] (double v) { const char* t[4] = { "100 ms", "200 ms", "800 ms", "AUTO" }; return String (t[jlimit (0, 3, (int) std::round (v))]); });
+        kLimRec.setTooltip ("Limiter recovery");
         button (kComp, ids::kComp, "COMP");
         button (kFast, ids::kFast, "FAST");
         button (kLimit, ids::kLim, "LIMIT");
         // VCA: clean input and output, VINTAGE with an amount
-        concentric (vThr, vRatio, ids::pThr, ids::pRatio, blue, dark, false, false, num, [] (double v) { return String (v, 1) + ":1"; });
+        knob (vThr, ids::pThr, blue, false, num);
+        knob (vRatio, ids::pRatio, dark, false, [] (double v) { return String (v, 1) + ":1"; });
         knob (vAtk, ids::pAtk, grey, false, [] (double v) { return timeText (v); });
         knob (vRel, ids::pRel, grey, false, [] (double v) { return timeText (v); });
         knob (vMk, ids::pMk, grey, false, num);
         vMk.setTooltip ("Clean output gain");
-        button (vTone, ids::pTone, "VINTAGE");
-        vTone.setTooltip ("Adds a little warmth; the menu sets how much (100 % = the original Vintage)");
-        warm.addItemList ({ "25%", "50%", "75%", "100%", "125%", "150%", "200%" }, 1);
-        warm.setTooltip ("Vintage warmth amount");
-        warm.getProperties().set ("button", true);
-        warm.setColour (ComboBox::textColourId, col::ink);
-        addAndMakeVisible (warm);
-        warmAtt = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, ids::pWarm, warm);
+        // VINTAGE: one button; clicking it opens its own list (Off or how much warmth), lit when on
+        vTone.setTooltip ("Vintage warmth: click for Off or the amount (100 % = the original Vintage)");
+        vTone.onClick = [this] { vintageMenu(); };
+        addAndMakeVisible (vTone);
+        syncVintage();
         // 88R: the console's controls (no attack knob: adaptive attack, FAST switch), make-up gain at the end
         auto* rPadP = proc.apvts.getRawParameterValue (ids::rPad);
-        concentric (rThr, rRatio, ids::rThr, ids::rRatio, blue, dark, false, false,
-                    [rPadP] (double v) { return signedDb (v - (rPadP->load() > 0.5f ? 20.0 : 0.0), 1) + " dBu"; },
-                    [] (double v) { return v >= 29.95 ? String ("inf") : String (v, 1) + ":1"; });
-        rThr.setTooltip ("Threshold in dBu (outer, +20 ... -10; with -20 dB: 0 ... -30) / ratio (inner, 1:1 ... inf)");
+        knob (rThr, ids::rThr, blue, false, [rPadP] (double v) { return signedDb (v - (rPadP->load() > 0.5f ? 20.0 : 0.0), 1) + " dBu"; });
+        rThr.setTooltip ("Threshold in dBu, +20 ... -10 (with -20 dB: 0 ... -30)");
+        knob (rRatio, ids::rRatio, dark, false, [] (double v) { return v >= 29.95 ? String ("inf") : String (v, 1) + ":1"; });
         knob (rRel, ids::rRel, grey, false, [] (double v) { return timeText (v); });
         rRel.setTooltip ("Release 30 ms ... 3 s; AUTO: programme dependent release");
         knob (rGain, ids::rGain, grey, false, num);
@@ -1551,13 +1554,12 @@ public:
         // gate (88R gate / expander)
         onOff (gIn, ids::gIn);
         auto* gPadP = proc.apvts.getRawParameterValue (ids::gPad);
-        concentric (gThr, gRange, ids::gThr, ids::gRange, blue, dark, false, false,
-                    [gPadP] (double v) { return signedDb (v - (gPadP->load() > 0.5f ? 40.0 : 0.0), 1) + " dBu"; },
-                    [] (double v) { return String (v, 1) + " dB"; });
-        gThr.setTooltip ("Threshold in dBu (outer, -25 ... +15; with -40 dB: -65 ... -25) / range (inner, 0 ... 60 dB)");
-        concentric (gRel, gHyst, ids::gRel, ids::gHyst, grey, dark, false, false, [] (double v) { return timeText (v); },
-                    [] (double v) { return v < 0.1 ? String ("EXP") : String (v, 1) + " dB"; });
-        gRel.setTooltip ("Release 10 ms ... 3 s (outer) / hysteresis 0 ... 25 dB (inner); fully down = 1:2 expander");
+        knob (gThr, ids::gThr, blue, false, [gPadP] (double v) { return signedDb (v - (gPadP->load() > 0.5f ? 40.0 : 0.0), 1) + " dBu"; });
+        gThr.setTooltip ("Threshold in dBu, -25 ... +15 (with -40 dB: -65 ... -25)");
+        knob (gRange, ids::gRange, dark, false, [] (double v) { return String (v, 1) + " dB"; });
+        knob (gRel, ids::gRel, grey, false, [] (double v) { return timeText (v); });
+        knob (gHyst, ids::gHyst, dark, false, [] (double v) { return v < 0.1 ? String ("EXP") : String (v, 1) + " dB"; });
+        gHyst.setTooltip ("Hysteresis 0 ... 25 dB; fully down = 1:2 expander");
         button (gFast, ids::gFast, "FAST");
         gFast.setTooltip ("Attack 500 us, FAST: 50 us");
         button (gPad, ids::gPad, "-40 dB");
@@ -1580,24 +1582,26 @@ public:
         flexKnob (mixK, "MIX", every (0, 100, 20, 10, false));
         flexKnob (scK, "SC HPF", { { 0, "OFF" }, { 1, "50" }, { 2, "80" }, { 3, "120" }, { 4, "160" }, { 5, "250" }, { 6, "400" } });
         flexKnob (drvK, "INPUT", every (-24, 24, 12, 6, true));
-        flexPair (kThr, kRatio, "THR / RATIO",
-                  steps (16, [] (int i) { return i % 5 == 0 ? signedDb (n1081::compThrDbu (i)) : String(); }),
-                  { { 0, "1.5" }, { 1, "2" }, { 2, "3" }, { 3, "4" }, { 4, "6" } });
+        flexKnob (kThr, "THRESHOLD", steps (16, [] (int i) { return i % 5 == 0 ? signedDb (n1081::compThrDbu (i)) : String(); }));
+        flexKnob (kRatio, "RATIO", { { 0, "1.5" }, { 1, "2" }, { 2, "3" }, { 3, "4" }, { 4, "6" } });
         flexKnob (kAtkK, "ATTACK ms", { { 0.5, "0.5" }, { 1, "1" }, { 2, "2" }, { 5, "5" }, { 10, "10" }, { 20, "20" }, { 50, "50" } });
         flexKnob (kRec, "RELEASE", { { 0, "400ms" }, { 1, "800ms" }, { 2, "1.5s" }, { 3, "AUTO" } });
         flexKnob (kGain, "MAKEUP", steps (11, [] (int i) { return i % 2 == 0 ? String ((int) n1081::compGainDb (i)) : String(); }));
-        flexPair (kLim, kLimRec, "LIMIT / REC",
-                  steps (9, [] (int i) { return i % 2 == 0 ? signedDb (n1081::limThrDbu (i)) : String(); }),
-                  { { 0, "100" }, { 1, "200" }, { 2, "800" }, { 3, "A" } });
-        flexPair (vThr, vRatio, "THR / RATIO", every (-80, 0, 20, 10, false), { { 1, "1" }, { 2, "2" }, { 4, "4" }, { 10, "10" }, { 20, "20" } });
+        flexKnob (kLim, "LIMIT", steps (9, [] (int i) { return i % 2 == 0 ? signedDb (n1081::limThrDbu (i)) : String(); }));
+        flexKnob (kLimRec, "LIMIT REC", { { 0, "100ms" }, { 1, "200ms" }, { 2, "800ms" }, { 3, "AUTO" } });
+        flexKnob (vThr, "THRESHOLD", every (-80, 0, 20, 10, false));
+        flexKnob (vRatio, "RATIO", { { 1, "1" }, { 2, "2" }, { 4, "4" }, { 10, "10" }, { 20, "20" } });
         flexKnob (vAtk, "ATTACK ms", { { 0.02, ".02" }, { 0.1, "0.1" }, { 1, "1" }, { 10, "10" }, { 100, "100" }, { 300, "300" } });
         flexKnob (vRel, "RELEASE", { { 20, "20ms" }, { 100, "100ms" }, { 500, "500ms" }, { 2000, "2s" }, { 10000, "10s" } });
         flexKnob (vMk, "OUTPUT", every (-24, 24, 12, 6, true));
-        flexPair (rThr, rRatio, "THR / RATIO", every (-10, 20, 10, 5, true), { { 1, "1" }, { 2, "2" }, { 4, "4" }, { 10, "10" }, { 30, "inf" } });
+        flexKnob (rThr, "THRESHOLD", every (-10, 20, 10, 5, true));
+        flexKnob (rRatio, "RATIO", { { 1, "1" }, { 2, "2" }, { 4, "4" }, { 10, "10" }, { 30, "inf" } });
         flexKnob (rRel, "RELEASE", { { 30, "30ms" }, { 100, "100ms" }, { 1000, "1s" }, { 3000, "3s" } });
         flexKnob (rGain, "MAKEUP", every (0, 30, 10, 5, false));
-        flexPair (gThr, gRange, "THR / RANGE", every (-25, 15, 10, 5, true), every (0, 60, 20, 10, false));
-        flexPair (gRel, gHyst, "REL / HYST", { { 10, "10ms" }, { 100, "100ms" }, { 1000, "1s" }, { 3000, "3s" } }, every (0, 25, 5, 5, false));
+        flexKnob (gThr, "THRESHOLD", every (-25, 15, 10, 5, true));
+        flexKnob (gRange, "RANGE", every (0, 60, 20, 10, false));
+        flexKnob (gRel, "RELEASE", { { 10, "10ms" }, { 100, "100ms" }, { 1000, "1s" }, { 3000, "3s" } });
+        flexKnob (gHyst, "HYST", every (0, 25, 5, 5, false));
 
         for (auto* b : std::initializer_list<Button*> { &compIn, &kComp, &kFast, &kLimit, &vTone, &rFast, &rAuto, &rPad, &gIn, &gFast, &gPad, &gOrder })
             b->getProperties().set ("text", true);
@@ -1608,7 +1612,7 @@ public:
         layoutModel();
         startTimerHz (30);
     }
-    ~DynPanel() override { typeAtt.reset(); warmAtt.reset(); releaseAttachments(); }
+    ~DynPanel() override { typeAtt.reset(); releaseAttachments(); }
     void syncVu() { for (int i = 0; i < 3; ++i) vuKey[i].setToggleState (proc.vuMode == i, dontSendNotification); vu.repaint(); }
 
     void paint (Graphics& g) override
@@ -1631,7 +1635,7 @@ public:
     {
         const int m = model();
         for (auto* c : std::initializer_list<Component*> { &kThr, &kRatio, &kAtkK, &kRec, &kGain, &kLim, &kLimRec, &kComp, &kFast, &kLimit }) c->setVisible (m == 0);
-        for (auto* c : std::initializer_list<Component*> { &vThr, &vRatio, &vAtk, &vRel, &vMk, &vTone, &warm }) c->setVisible (m == 1);
+        for (auto* c : std::initializer_list<Component*> { &vThr, &vRatio, &vAtk, &vRel, &vMk, &vTone }) c->setVisible (m == 1);
         for (auto* c : std::initializer_list<Component*> { &rThr, &rRatio, &rRel, &rGain, &rFast, &rAuto, &rPad }) c->setVisible (m == 2);
         resized(); repaint();
     }
@@ -1649,26 +1653,24 @@ public:
         for (int i = 0; i < 3; ++i) vuKey[i].setBounds (vx + vw + 6, vy + i * 21, kSmallW, 21);
         presets.setBounds (kW - 14 - 80, 13, 80, kBtnH);
 
-        // INPUT first, the make-up / output last; 2254 and VCA in four columns, the 88R in three
-        const int cols = m == 2 ? 3 : 4, colW = (kW - 24) / cols, x0 = 12, colW3 = (kW - 24) / 3;
-        auto cell  = [&] (int c, int y, int hh) { return Rectangle<int> (x0 + c * colW, y, colW, hh); };
-        auto cell3 = [&] (int c, int y, int hh) { return Rectangle<int> (x0 + c * colW3, y, colW3, hh); };
+        // INPUT first, the make-up / output last; every knob on its own and full size. A row's knobs share its width.
+        const int x0 = 12, W = kW - 24;
+        auto cellN = [&] (int n, int c, int y, int hh) { const int w = W / n; return Rectangle<int> (x0 + c * w, y, w, hh); };
         const int sy = vy + vh + 6;                                   // the type's switches, above the knobs
-        const int top = sy + (m == 1 ? 2 : 24), gHead = 26;
+        const int top = sy + 24, gHead = 26;
         const int R = jmax (50, ((h - 10) - top - 2 - 8 - gHead) / 3);  // two compressor rows and the gate row: same height
-        Slider* row1[4] {}; Slider* row2[4] {};
-        if (m == 0)      { Slider* a[4] { &drvK, &kThr, &kAtkK, &kRec }; Slider* b[4] { &kLim, &mixK, &scK, &kGain }; std::copy (a, a + 4, row1); std::copy (b, b + 4, row2); }
-        else if (m == 1) { Slider* a[4] { &drvK, &vThr, &vAtk, &vRel }; Slider* b[4] { nullptr, &mixK, &scK, &vMk }; std::copy (a, a + 4, row1); std::copy (b, b + 4, row2); }
-        else             { Slider* a[3] { &drvK, &rThr, &rRel };        Slider* b[3] { &mixK, &scK, &rGain };          std::copy (a, a + 3, row1); std::copy (b, b + 3, row2); }
-        for (int c = 0; c < cols; ++c) { if (row1[c]) row1[c]->setBounds (cell (c, top, R)); if (row2[c]) row2[c]->setBounds (cell (c, top + R, R)); }
-        auto sw = [&] (Button& b, int c, int w) { b.setBounds (cell (c, sy, 24).getCentreX() - w / 2, sy, w, 22); };
-        if (m == 0)      { sw (kComp, 1, 56); sw (kFast, 2, 56); sw (kLimit, 3, 56); }
-        else if (m == 1) {                                            // VINTAGE and its amount where row 2 starts
-            const auto c0 = cell (0, top + R, R);
-            vTone.setBounds (c0.getCentreX() - 36, c0.getCentreY() - 26, 72, 22);
-            warm.setBounds (c0.getCentreX() - 33, c0.getCentreY() + 2, 66, 24);
-        }
-        else             { sw (rFast, 0, 44); sw (rPad, 1, 56); sw (rAuto, 2, 48); }
+        std::vector<Component*> row1, row2;
+        if (m == 0)      { row1 = { &drvK, &kThr, &kRatio, &kAtkK, &kRec }; row2 = { &kLim, &kLimRec, &mixK, &scK, &kGain }; }
+        else if (m == 1) { row1 = { &drvK, &vThr, &vRatio, &vAtk, &vRel }; row2 = { &mixK, &scK, &vMk }; }
+        else             { row1 = { &drvK, &rThr, &rRatio, &rRel };         row2 = { &mixK, &scK, &rGain }; }
+        const int n1 = (int) row1.size(), n2 = (int) row2.size();
+        for (int c = 0; c < n1; ++c) row1[(size_t) c]->setBounds (cellN (n1, c, top, R));
+        for (int c = 0; c < n2; ++c) row2[(size_t) c]->setBounds (cellN (n2, c, top + R, R));
+        // switches above the knob they belong to
+        auto sw = [&] (Button& b, int n, int c, int w) { b.setBounds (cellN (n, c, sy, 24).getCentreX() - w / 2, sy, w, 22); };
+        if (m == 0)      { sw (kComp, 5, 1, 56); sw (kFast, 5, 3, 56); sw (kLimit, 5, 0, 56); }
+        else if (m == 1) { sw (vTone, 5, 0, 104); }
+        else             { sw (rPad, 4, 1, 56); sw (rFast, 4, 2, 48); sw (rAuto, 4, 3, 48); }
         const int cBottom = top + 2 * R + 2;
         rows.push_back ({ {}, { 10, sy - 2, kW - 20, cBottom - sy + 2 } });
 
@@ -1679,19 +1681,21 @@ public:
         gOrder.setBounds (kW - 16 - 44, gy + 3, 44, 22);
         gateBar = { gateTitle.getRight() + 2, gy + 7, gOrder.getX() - 6 - gateTitle.getRight() - 2, 14 };
         const int gt = gy + gHead;
-        gThr.setBounds (cell3 (0, gt, R)); gRel.setBounds (cell3 (1, gt, R));
-        const auto c2 = cell3 (2, gt, R);
-        gPad.setBounds (c2.getCentreX() - 28, c2.getCentreY() - 28, 56, 24);
-        gFast.setBounds (c2.getCentreX() - 28, c2.getCentreY() + 4, 56, 24);
+        gThr.setBounds (cellN (5, 0, gt, R)); gRange.setBounds (cellN (5, 1, gt, R));
+        gRel.setBounds (cellN (5, 2, gt, R)); gHyst.setBounds (cellN (5, 3, gt, R));
+        const auto c4 = cellN (5, 4, gt, R);
+        gPad.setBounds (c4.getCentreX() - 28, c4.getCentreY() - 28, 56, 24);
+        gFast.setBounds (c4.getCentreX() - 28, c4.getCentreY() + 4, 56, 24);
 
-        // bigger printed numbers (at least the EQ's), one size for the whole panel, gate included
+        // bigger printed numbers (at least the EQ's), one size for the whole panel; every knob the same size
         const float np = jlimit (9.0f, 11.5f, (float) R * 0.12f);
-        flexNumbers ({ &mixK, &scK, &drvK, &kThr, &kAtkK, &kRec, &kGain, &kLim, &vThr, &vAtk, &vRel, &vMk, &rThr, &rRel, &rGain, &gThr, &gRel }, np);
-        // single knobs one size, nested pairs one size (a pair needs room for its two rings, singles can be bigger)
-        if (m == 0)      { flexEqualise ({ &drvK, &kAtkK, &kRec, &mixK, &scK, &kGain }); flexEqualise ({ &kThr, &kLim, &gThr, &gRel }); }
-        else if (m == 1) { flexEqualise ({ &drvK, &vAtk, &vRel, &mixK, &scK, &vMk });   flexEqualise ({ &vThr, &gThr, &gRel }); }
-        else             { flexEqualise ({ &drvK, &rRel, &mixK, &scK, &rGain });        flexEqualise ({ &rThr, &gThr, &gRel }); }
+        flexNumbers ({ &mixK, &scK, &drvK, &kThr, &kRatio, &kAtkK, &kRec, &kGain, &kLim, &kLimRec, &vThr, &vRatio, &vAtk, &vRel, &vMk,
+                       &rThr, &rRatio, &rRel, &rGain, &gThr, &gRange, &gRel, &gHyst }, np);
+        if (m == 0)      flexEqualise ({ &drvK, &kThr, &kRatio, &kAtkK, &kRec, &kLim, &kLimRec, &mixK, &scK, &kGain, &gThr, &gRange, &gRel, &gHyst });
+        else if (m == 1) flexEqualise ({ &drvK, &vThr, &vRatio, &vAtk, &vRel, &mixK, &scK, &vMk, &gThr, &gRange, &gRel, &gHyst });
+        else             flexEqualise ({ &drvK, &rThr, &rRatio, &rRel, &mixK, &scK, &rGain, &gThr, &gRange, &gRel, &gHyst });
     }
+
     // the top strip (above the VU, not on a control) drags the panel
     void mouseMove (const MouseEvent& e) override { setMouseCursor (onStrip (e) ? MouseCursor::DraggingHandCursor : MouseCursor::NormalCursor); }
     void mouseDown (const MouseEvent& e) override { dragging = onStrip (e); if (dragging && onDragStart) onDragStart (e); }
@@ -1703,6 +1707,7 @@ private:
     void timerCallback() override
     {
         vu.tick();
+        syncVintage();
         const String t = gateFirst && gateFirst() ? "PRE" : "POST";
         if (gOrder.getButtonText() != t) gOrder.setButtonText (t);
         repaint (gateBar.expanded (4));
@@ -1800,6 +1805,31 @@ private:
             }
     }
     int model() const { return jlimit (0, 2, type.getSelectedItemIndex()); }
+    static constexpr const char* kWarmNames[7] = { "25%", "50%", "75%", "100%", "125%", "150%", "200%" };
+    void syncVintage()
+    {
+        const bool on = proc.apvts.getRawParameterValue (ids::pTone)->load() > 0.5f;
+        const int a = jlimit (0, 6, (int) proc.apvts.getRawParameterValue (ids::pWarm)->load());
+        const String t = on ? "VINTAGE " + String (kWarmNames[a]) : String ("VINTAGE");
+        if (vTone.getButtonText() != t) vTone.setButtonText (t);
+        vTone.setToggleState (on, dontSendNotification);
+    }
+    void vintageMenu()
+    {
+        const bool on = proc.apvts.getRawParameterValue (ids::pTone)->load() > 0.5f;
+        const int a = jlimit (0, 6, (int) proc.apvts.getRawParameterValue (ids::pWarm)->load());
+        PopupMenu m; m.setLookAndFeel (&getLookAndFeel());
+        m.addItem (1, "Off", true, ! on);
+        for (int i = 0; i < 7; ++i) m.addItem (10 + i, kWarmNames[i], true, on && a == i);
+        Component::SafePointer<DynPanel> safe (this);
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&vTone), [safe] (int r) {
+            if (safe == nullptr || r <= 0) return;
+            auto set = [safe] (const char* id, float v) { auto* q = safe->proc.apvts.getParameter (id); q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (v)); q->endChangeGesture(); };
+            if (r == 1) set (ids::pTone, 0.0f);
+            else { set (ids::pWarm, (float) (r - 10)); set (ids::pTone, 1.0f); }
+            safe->syncVintage();
+        });
+    }
 
     VuMeter vu;
     TextButton vuKey[3];
@@ -1809,10 +1839,8 @@ private:
     bool dragging = false;
     std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> typeAtt;
     TextButton compIn, kComp, kFast, kLimit, vTone, rFast, rAuto, rPad, gIn, gFast, gPad, gOrder;
-    FineKnob mixK, scK, drvK, kThr, kAtkK, kRec, kGain, kLim, vThr, vAtk, vRel, vMk, rThr, rRel, rGain, gThr, gRel;
-    CentreKnob kRatio, kLimRec, vRatio, rRatio, gRange, gHyst;
-    ComboBox warm;
-    std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> warmAtt;
+    FineKnob mixK, scK, drvK, kThr, kRatio, kAtkK, kRec, kGain, kLim, kLimRec, vThr, vRatio, vAtk, vRel, vMk,
+             rThr, rRatio, rRel, rGain, gThr, gRange, gRel, gHyst;
     Rectangle<int> gateTitle, gateBar;
 };
 
