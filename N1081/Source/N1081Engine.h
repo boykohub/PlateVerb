@@ -306,7 +306,7 @@ struct Channel {
 static const double kCompRatios[5]  = { 1.5, 2, 3, 4, 6 };
 static const double kCompRecMs[3]   = { 400, 800, 1500 };      // index 3 = auto
 static const double kLimRecMs[3]    = { 100, 200, 800 };       // index 3 = auto
-static const double kScHpf[6]       = { 0, 50, 80, 120, 160, 250 };
+static const double kScHpf[7]       = { 0, 50, 80, 120, 160, 250, 400 };
 constexpr double kDbuOffset = 18.0;                              // 0 dBFS = +18 dBu
 inline double compThrDbu (int step) { return -20.0 + 2.0 * step; }   // 16 steps, -20 ... +10 dBu
 inline double limThrDbu  (int step) { return  4.0 + 2.0 * step; }    //  9 steps,  +4 ... +20 dBu
@@ -315,7 +315,7 @@ inline double compGainDb (int step) { return  2.0 * step; }          // 11 steps
 struct CompParams2254 {
     bool compOn = true, limOn = false, fastAtk = false;
     int thr = 8, ratio = 2, rec = 1, gain = 0, lim = 4, limRec = 1, scHpf = 0;
-    double mix = 1.0;
+    double mix = 1.0, atkMs = 5.0;                 // compressor attack: the original is fixed at 5 ms
 };
 
 struct Comp2254 {
@@ -377,7 +377,7 @@ struct Comp2254 {
         double grC = 0;
         if (p.compOn) {
             const double tgt = knee (detDbu - compThrDbu (p.thr), kCompRatios[p.ratio] - 1.0);   // feedback: GR = (out - thr)(R - 1)
-            const double aA = coef (p.fastAtk ? 1.5 : 5.0);
+            const double aA = coef (p.fastAtk ? p.atkMs * 0.3 : p.atkMs);   // 5 ms = the original (FAST: 1.5 ms)
             if (p.rec < 3) {
                 const double aR = coef (kCompRecMs[p.rec] / 4.6);       // time to recover ~99 %
                 envC += (tgt - envC) * (tgt > envC ? aA : aR);
@@ -428,9 +428,10 @@ struct Comp2254 {
 
 // ================================================================== Neve 88R channel compressor (VCA, stereo linked)
 // Published 88R limiter/compressor: threshold +20 ... -10 dBu (a -20 dB switch moves it to 0 ... -30), ratio 1:1 ... infinity:1,
-// attack 3 ... 7 ms (FAST: 1 ... 7 ms), release 10 ms ... 3 s or AUTO (program dependent), make-up gain 0 ... 30 dB.
+// release 30 ms ... 3 s or AUTO (program dependent), make-up gain 0 ... 30 dB. No attack knob: Neve's adaptive attack, the
+// further the signal goes over the threshold the faster it reacts; FAST: anything more than 4 dB over is caught in 0.1 ms.
 // A clean VCA (THAT 2181 class): no added colour, the sound is in the detector and the timing.
-struct Comp88Params { double thrDbu = 0, ratio = 4, atkMs = 5, relMs = 300, gainDb = 0, mix = 1; bool autoRel = false; int scHpf = 0; };
+struct Comp88Params { double thrDbu = 0, ratio = 4, relMs = 300, gainDb = 0, mix = 1; bool autoRel = false, fast = false; int scHpf = 0; };
 
 struct Comp88 {
     double fs = 96000, env = 0, grFast = 0, grSlow = 0, gr = 0;
@@ -454,7 +455,10 @@ struct Comp88 {
         const double over = lvlDbu - p.thrDbu, k = 6.0;
         const double tgt = over <= -k / 2 ? 0.0 : over >= k / 2 ? over * slope : slope * (over + k / 2) * (over + k / 2) / (2 * k);
         // attack / release in the dB domain; AUTO: a fast release for peaks plus a slow one that holds sustained compression
-        const double aA = coef (p.atkMs / 2.3, fs);
+        // adaptive attack: ~6 ms just over the threshold, down to ~1 ms when far over; FAST: 0.1 ms above 4 dB over
+        const double overDb = std::max (0.0, over);
+        const double atkMs = p.fast && overDb > 4.0 ? 0.1 : 6.0 / (1.0 + overDb / 4.0) + 0.5;
+        const double aA = coef (atkMs / 2.3, fs);
         if (p.autoRel) {
             grFast += (tgt - grFast) * (tgt > grFast ? aA : coef (60.0, fs));
             grSlow += (tgt - grSlow) * (tgt > grSlow ? coef (400.0, fs) : coef (2500.0, fs));
