@@ -11,7 +11,7 @@ using namespace juce;
 namespace ids {
     static const char* line = "line";   static const char* out = "output";  static const char* inGain = "ingain";
     static const char* hpf = "hpf";     static const char* lpf = "lpf";
-    static const char* eqIn = "eqin";   static const char* phase = "phase";
+    static const char* eqIn = "eqin";   static const char* phase = "phase";  static const char* chMode = "chmode";
     static const char* freq[4] = { "lf_freq", "lmf_freq", "hmf_freq", "hf_freq" };
     static const char* gain[4] = { "lf_gain", "lmf_gain", "hmf_gain", "hf_gain" };
     static const char* alt [4] = { "lf_peak", "lmf_hiq", "hmf_hiq", "hf_peak" };
@@ -76,6 +76,7 @@ static AudioProcessorValueTreeState::ParameterLayout makeLayout()
     }
     bln (ids::eqIn, "EQ In", true);
     bln (ids::phase, "Phase", false);
+    choice (ids::chMode, "Channel Mode", { "Stereo", "Left", "Right", "Mid", "Side" }, 0);     // what the whole strip works on
     flt (ids::out, "1081 Output", NormalisableRange<float> (-24.f, 24.f, 0.f), 0.f, "dB", 1);
     choice (ids::order, "Module Order", { "EQ > Comp > Gate", "EQ > Gate > Comp", "Comp > EQ > Gate",
                                           "Comp > Gate > EQ", "Gate > EQ > Comp", "Gate > Comp > EQ" }, 1);
@@ -147,7 +148,7 @@ public:
     {
         auto p = [this] (const char* id) { return apvts.getRawParameterValue (id); };
         pLine = p (ids::line); pOut = p (ids::out); pIn = p (ids::inGain); pHpf = p (ids::hpf); pLpf = p (ids::lpf);
-        pEq = p (ids::eqIn); pPhase = p (ids::phase); pOrder = p (ids::order);
+        pEq = p (ids::eqIn); pPhase = p (ids::phase); pOrder = p (ids::order); pMode = p (ids::chMode);
         for (int b = 0; b < 4; ++b) { pFreq[b] = p (ids::freq[b]); pGain[b] = p (ids::gain[b]); pAlt[b] = p (ids::alt[b]); pQ[b] = p (ids::q[b]); }
         cModel = p (ids::cModel); cIn = p (ids::cIn); cDrive = p (ids::cDrive); cMix = p (ids::cMix); cSc = p (ids::cSc);
         kThr = p (ids::kThr); kRatio = p (ids::kRatio); kRec = p (ids::kRec); kGain = p (ids::kGain); kFast = p (ids::kFast);
@@ -253,7 +254,7 @@ public:
                 uiScale = (float) (double) st.getProperty ("uiScale", 1.0);
                 compOpen = (bool) st.getProperty ("compOpen", false);
                 gateOpen = (bool) st.getProperty ("gateOpen", false);
-                compOpen = compOpen || gateOpen;           // one dynamics panel now
+                compOpen = true;                           // the dynamics panel is always shown now
                 vuMode = (int) st.getProperty ("vuMode", 2);
                 compactEq = (bool) st.getProperty ("compactEq", false);
                 for (int b = 0; b < 4; ++b) {
@@ -280,10 +281,10 @@ public:
     }
 
     AudioProcessorValueTreeState apvts;
-    std::atomic<float> eqInMeter { 0 }, meter { 0 }, vuIn { 0 }, vuOut { 0 }, vuGr { 0 }, gateAtten { 0 };
+    std::atomic<float> eqInMeter { 0 }, eqOutMeter { 0 }, meter { 0 }, vuIn { 0 }, vuOut { 0 }, vuGr { 0 }, gateAtten { 0 };
     std::atomic<int> activeFactor { 1 };
     std::atomic<double> sampleRateUi { 48000 };
-    float uiScale = 1.0f; bool compOpen = false /* dynamics panel shown */, gateOpen = false; int vuMode = 2;   // VU: 0 in, 1 out, 2 GR
+    float uiScale = 1.0f; bool compOpen = true /* dynamics panel shown (always) */, gateOpen = false; int vuMode = 2;   // VU: 0 in, 1 out, 2 GR
     bool compactEq = false;                              // settings: concentric EQ / filter knobs (smaller plugin)
     bool qOpen[4] { false, false, false, false };        // Q button turned into a Q knob (right-click / Ctrl+click)
     float qLast[4] { 1, 1, 1, 1 };                       // last user Q of a knob that was closed, brought back on reopen
@@ -351,8 +352,10 @@ private:
 
         // per-block targets; gains ramp linearly across the block
         auto ramp = [n] (SmoothedValue<float>& s, float target) { s.setTargetValue (target); const float a = s.getCurrentValue(); s.skip (n); return std::make_pair (a, s.getCurrentValue()); };
-        const auto inG  = ramp (inSm,  (float) Decibels::decibelsToGain (pIn->load()));
-        const auto outG = ramp (outSm, (float) Decibels::decibelsToGain (pOut->load()));
+        // INPUT and OUTPUT belong to the EQ: with the EQ switched off they are out of the chain (0 dB)
+        const bool eqOn = pEq->load() > 0.5f;
+        const auto inG  = ramp (inSm,  eqOn ? (float) Decibels::decibelsToGain (pIn->load())  : 1.0f);
+        const auto outG = ramp (outSm, eqOn ? (float) Decibels::decibelsToGain (pOut->load()) : 1.0f);
         const auto drv  = ramp (drvSm, (float) Decibels::decibelsToGain (cDrive->load()));
         for (int b = 0; b < 4; ++b) gainSm[b].setTargetValue (pEq->load() > 0.5f ? pGain[b]->load() : 0.f);
         const int hpf = (int) pHpf->load(), lpf = (int) pLpf->load();
@@ -390,7 +393,8 @@ private:
         gp.hystDb = gHyst->load(); gp.expander = gp.hystDb < 0.1;
         updatePvSc();
         int order[3]; currentOrder (order);
-        double sIn = 0, sOut = 0, grMax = 0, gateMax = 0, eqPk = 0;
+        double sIn = 0, sOut = 0, grMax = 0, gateMax = 0, eqPk = 0, eqOutPk = 0;
+        const int mode = jlimit (0, 4, (int) pMode->load());     // 0 stereo, 1 left, 2 right, 3 mid, 4 side
 
         constexpr int sub = 32;
         for (int s0 = 0; s0 < m; s0 += sub) {
@@ -401,13 +405,26 @@ private:
                 const double t = (double) k / (double) m;
                 auto lerp = [t] (const std::pair<float, float>& p) { return (double) p.first + ((double) p.second - (double) p.first) * t; };
                 double L = hi[0][k], R = hi[1][k];
+                // LEFT / RIGHT / MID / SIDE: only that part goes through the strip, the rest passes untouched
+                double keep = 0;
+                if (mode != 0) {
+                    double a = 0;
+                    switch (mode) {
+                        case 1: a = L; keep = R; break;
+                        case 2: a = R; keep = L; break;
+                        case 3: a = 0.5 * (L + R); keep = 0.5 * (L - R); break;
+                        default: a = 0.5 * (L - R); keep = 0.5 * (L + R); break;
+                    }
+                    L = R = a;
+                }
                 for (int stage = 0; stage < 3; ++stage) {
                     switch (order[stage]) {
-                        case ModEq: {                        // 1081: clean trim -> circuit -> output trim, which feeds the next module
-                            eqPk = jmax (eqPk, std::abs (L), std::abs (R));     // what arrives: from the DAW or the dynamics
+                        case ModEq: {                        // 1081: INPUT (line amplifier gain) -> circuit -> OUTPUT, which feeds the next module
                             const double gi = lerp (inG), go = lerp (outG);
-                            L = ch[0].process (L, gi, hpf, lpf) * go;           // INPUT = the line amplifier's gain
+                            eqPk = jmax (eqPk, std::abs (L * gi), std::abs (R * gi));   // EQ input meter: after INPUT
+                            L = ch[0].process (L, gi, hpf, lpf) * go;
                             R = ch[1].process (R, gi, hpf, lpf) * go;
+                            eqOutPk = jmax (eqOutPk, std::abs (L), std::abs (R));      // EQ output meter: after OUTPUT
                         } break;
                         case ModComp: if (compOn) {          // clean input gain into the compressor
                             sIn += L * L + R * R;                // VU IN: what arrives from the DAW or the EQ
@@ -434,6 +451,13 @@ private:
                         default: break;
                     }
                 }
+                switch (mode) {
+                    case 1: R = keep; break;
+                    case 2: R = L; L = keep; break;
+                    case 3: { const double a = L; L = a + keep; R = a - keep; } break;
+                    case 4: { const double a = L; L = keep + a; R = keep - a; } break;
+                    default: break;
+                }
                 hi[0][k] = L; hi[1][k] = R;
             }
         }
@@ -459,6 +483,7 @@ private:
         specPos.store (sp);
         meter.store (jmax (peak, meter.load() * 0.85f));
         eqInMeter.store (jmax ((float) eqPk, eqInMeter.load() * 0.85f));
+        eqOutMeter.store (jmax ((float) eqOutPk, eqOutMeter.load() * 0.85f));
         vuIn.store (compOn ? (float) std::sqrt (sIn / (2.0 * m)) : 0.f);
         vuOut.store (compOn ? (float) std::sqrt (sOut / (2.0 * m)) : 0.f);
         vuGr.store (compOn ? (float) grMax : 0.f);
@@ -515,7 +540,7 @@ private:
         }
     }
 
-    std::atomic<float>* pLine {}, * pOut {}, * pIn {}, * pHpf {}, * pLpf {}, * pEq {}, * pPhase {}, * pOrder {};
+    std::atomic<float>* pLine {}, * pOut {}, * pIn {}, * pHpf {}, * pLpf {}, * pEq {}, * pPhase {}, * pOrder {}, * pMode {};
     std::atomic<float>* pFreq[4] {}, * pGain[4] {}, * pAlt[4] {}, * pQ[4] {};
     std::atomic<float>* cModel {}, * cIn {}, * cDrive {}, * cMix {}, * cSc {};
     std::atomic<float>* kAtk {}, * qWarm {}, * kThr {}, * kRatio {}, * kRec {}, * kGain {}, * kFast {}, * kComp {}, * kLim {}, * kLimLvl {}, * kLimRec {};
@@ -757,7 +782,7 @@ public:
             return;
         }
         const bool on = b.getToggleState();
-        if ((int) b.getProperties()["icon"] != 0 || (bool) b.getProperties()["text"]) {     // no key: the wave or the word alone
+        if ((int) b.getProperties()["icon"] != 0 || (bool) b.getProperties()["text"] || (bool) b.getProperties()["lamp"]) {     // no key: the wave or the word alone
             if (over || down) { g.setColour (Colours::white.withAlpha (down ? 0.10f : 0.05f)); g.fillRoundedRectangle (r, 4); }
             return;
         }
@@ -776,6 +801,12 @@ public:
             const auto r = b.getLocalBounds().toFloat().reduced (b.getWidth() * 0.18f, b.getHeight() * 0.26f);
             g.setColour (b.getToggleState() ? col::lampOn : Colours::white.withAlpha (0.92f));
             g.strokePath (shapeIcon (icon, b.getToggleState(), r), PathStrokeType (2.0f, PathStrokeType::curved, PathStrokeType::rounded));
+            return;
+        }
+        if ((bool) b.getProperties()["lamp"]) {                                 // EQ / COMP on-off: the word alone, yellow when on, grey when off
+            g.setColour (b.getToggleState() ? col::lampOn : col::dim.darker (0.15f));
+            g.setFont (uiFont (13.0f, true));
+            g.drawFittedText (b.getButtonText(), b.getLocalBounds(), Justification::centred, 1);
             return;
         }
         if ((bool) b.getProperties()["text"]) {                                 // the word alone: white, yellow when on
@@ -1049,7 +1080,7 @@ public:
         auto r = getLocalBounds().toFloat();
         g.setColour (col::well); g.fillRoundedRectangle (r, 5);
         auto mr = r.removeFromRight (10).reduced (2, 6);
-        auto ml = r.removeFromLeft (10).reduced (2, 6);       // input meter: what arrives at the EQ
+        auto ml = r.removeFromLeft (10).reduced (2, 6);       // EQ input meter (after INPUT); right: EQ output (after OUTPUT)
         plot = r.reduced (8, 6);
         g.setFont (uiFont (10.f, false));
         for (double f : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 }) {
@@ -1109,8 +1140,8 @@ public:
             g.setColour (db > -1.f ? Colours::red : db > -12.f ? col::lampOn : Colour (0xff7fc97f));
             g.fillRect (m.withTop (m.getBottom() - m.getHeight() * frac));
         };
-        bar (ml, proc.eqInMeter.load());
-        bar (mr, proc.meter.load());
+        bar (ml, proc.eqInMeter.load());              // after INPUT
+        bar (mr, proc.eqOutMeter.load());             // after OUTPUT
     }
 
     // drag a dot: up/down = gain, left/right = frequency (hardware steps); right-drag up/down or mouse wheel = free Q
@@ -1301,18 +1332,10 @@ public:
             knob (gain[b], ids::gain[b], col::capBlack.brighter (0.25f), false, db);
             button (alt[b], ids::alt[b], {});
             alt[b].getProperties().set ("icon", b == 0 ? 1 : b == 3 ? 2 : 3);
-            alt[b].setTooltip (String (b == 0 || b == 3 ? "Shelf / peak" : "Wide / sharp (Hi-Q)")
-                               + ".  After a right-drag on the graph: click = original 1081 curve, click again = your setting.  Right-click: Q knob");
-            // pressing the button always lands on the hardware curve for that setting
-            alt[b].onClick = [this, b] { setQ (b, 1.0f); };
-            alt[b].onSecondary = [this, b] { openQ (b); };
-            // a band set by right-dragging its dot: one click = back to the 1081's own curve, the next click = back to your setting
-            alt[b].onPrimary = [this, b] {
-                const float q = qNow (b);
-                if (std::abs (q - 1.0f) > 0.005f) { proc.qLast[b] = q; setQ (b, 1.0f); proc.qBack[b] = true; return true; }
-                if (proc.qBack[b]) { proc.qBack[b] = false; setQ (b, proc.qLast[b]); return true; }
-                return false;
-            };
+            alt[b].setTooltip (String (b == 0 || b == 3 ? "Click: shelf / peak" : "Click: wide / sharp (Hi-Q)")
+                               + ".  Right-click: Q back to the original 1081 curve");
+            // left-click: wide <-> sharp (shelf <-> peak); right-click: the band's Q back to the original
+            alt[b].onSecondary = [this, b] { proc.qBack[b] = false; setQ (b, 1.0f); };
             knob (qk[b], ids::q[b], col::capGrey, false, [this, b] (double v) {
                 auto prm = proc.currentParams(); prm.qMul[b] = v;
                 const auto sp = n1081::bandSpec (prm, b);
@@ -1323,8 +1346,15 @@ public:
         }
         knob (out, ids::out, col::capGrey, false, db);
         button (eqIn, ids::eqIn, "EQ");
+        eqIn.getProperties().set ("lamp", true);
+        eqIn.setTooltip ("EQ on / off (INPUT and OUTPUT are part of the EQ)");
+        // channel: phase and STEREO / LEFT / RIGHT / MID / SIDE, for the whole strip (outside the EQ's dark area)
         button (phase, ids::phase, String (CharPointer_UTF8 ("\xc3\x98")));
-        phase.setTooltip ("Phase (polarity) invert");
+        phase.setTooltip ("Phase (polarity) invert, whole channel");
+        chMode.setTooltip ("What the whole strip works on: stereo, left, right, mid or side");
+        chMode.onClick = [this] { modeMenu(); };
+        addAndMakeVisible (chMode);
+        syncChannel();
 
         // concentric pairs for the compact layout: frequency = outer ring, gain = centre cap; HPF ring + LPF cap
         concentric (cHpf, cLpf, ids::hpf, ids::lpf, col::capGrey, col::capGrey.darker (0.25f), true, true);
@@ -1400,7 +1430,10 @@ public:
         auto r = section ("INPUT", 102);
         line.setVisible (false);                              // INPUT is the line amplifier's gain now: one knob, 0 in the middle
         inGain.setBounds (r.getX(), k0 + kAll / 4, r.getWidth(), kAll / 2);      // centred in the column
-        btn (phase, r);
+        // the channel switches sit under the INPUT column, outside its dark area
+        rows.back().r.setHeight (btnY - 6);
+        phase.setBounds (r.getX(), r.getY() + btnY, kSmallW, kBtnH);
+        chMode.setBounds (phase.getRight() + 4, r.getY() + btnY, r.getWidth() - kSmallW - 4, kBtnH);
         r = section ("FILTERS", 96);
         if (cmp) cHpf.setBounds (r.getX(), k0, r.getWidth(), kAll);
         else { hpf.setBounds (r.getX(), k0, r.getWidth(), kAll / 2); lpf.setBounds (r.getX(), k0 + kAll / 2, r.getWidth(), kAll / 2); }
@@ -1412,7 +1445,7 @@ public:
             btn (alt[b], r);
             qk[b].setTextBoxStyle (Slider::TextBoxRight, true, 52, 18);
             qk[b].setBounds (r.getCentreX() - 42, r.getY() + btnY - 1, 84, 28);
-            alt[b].setVisible (! proc.qOpen[b]); qk[b].setVisible (proc.qOpen[b]);
+            alt[b].setVisible (true); qk[b].setVisible (false);      // the picture is the Q control now (no Q knob)
         }
         r = Rectangle<int> (kOutX, top, kOutW, h); rows.push_back ({ "OUTPUT", r });
         out.setBounds (r.getX(), k0 + kAll / 4 - (cmp ? 0 : 8), r.getWidth(), kAll / 2);
@@ -1422,14 +1455,43 @@ public:
             for (auto* k : std::initializer_list<Slider*> { &inGain, &hpf, &lpf, &freq[0], &freq[1], &freq[2], &freq[3], &gain[0], &gain[1], &gain[2], &gain[3], &out })
                 { flexInfo()[k].forceD = jmax (flexInfo()[k].forceD, 55.6f); k->repaint(); }
         btn (eqIn, r);
-        eqIn.setButtonText (cmp ? "EQ IN" : "EQ");
-        if (! cmp) captions.push_back ({ "EQ IN", { r.getX(), r.getY() + btnY - 16, r.getWidth(), 12 } });
+        eqIn.setButtonText ("EQ");
+    }
+    // y of the button line (EQ on/off): the compressor's COMP sits at the same height
+    static int switchY (bool cmp, int panelH) { const int top = 138 + (cmp ? 0 : 36), h = panelH - top - 12; return top + (cmp ? h - 32 : 228); }
+    // EQ off: INPUT and OUTPUT are out of the chain, shown greyed
+    void syncEqIn()
+    {
+        const bool on = proc.apvts.getRawParameterValue (ids::eqIn)->load() > 0.5f;
+        for (auto* k : { &inGain, &out }) if (k->isEnabled() != on) { k->setEnabled (on); k->setAlpha (on ? 1.0f : 0.35f); }
+        syncChannel();
+    }
+    void syncChannel()
+    {
+        static const char* t[5] = { "STEREO", "LEFT", "RIGHT", "MID", "SIDE" };
+        const int m = jlimit (0, 4, (int) proc.apvts.getRawParameterValue (ids::chMode)->load());
+        if (chMode.getButtonText() != t[m]) chMode.setButtonText (t[m]);
+        chMode.setToggleState (m != 0, dontSendNotification);
     }
 
 private:
     RangedAudioParameter* qParam (int b) const { return proc.apvts.getParameter (ids::q[b]); }
     float qNow (int b) const { auto* q = qParam (b); return q->convertFrom0to1 (q->getValue()); }
     void setQ (int b, float v) { auto* q = qParam (b); q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (v)); q->endChangeGesture(); }
+    void modeMenu()
+    {
+        static const char* t[5] = { "Stereo", "Left", "Right", "Mid", "Side" };
+        auto* prm = proc.apvts.getParameter (ids::chMode);
+        const int cur = jlimit (0, 4, (int) proc.apvts.getRawParameterValue (ids::chMode)->load());
+        PopupMenu m; m.setLookAndFeel (&getLookAndFeel());
+        for (int i = 0; i < 5; ++i) m.addItem (i + 1, t[i], true, i == cur);
+        Component::SafePointer<EqPanel> safe (this);
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&chMode), [safe, prm] (int r) {
+            if (safe == nullptr || r <= 0) return;
+            prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (r - 1))); prm->endChangeGesture();
+            safe->syncChannel();
+        });
+    }
     void openQ (int b)
     {
         if (proc.qOpen[b]) return;
@@ -1450,7 +1512,7 @@ private:
     CentreKnob cLpf, cGain[4];
     QKnob qk[4];
     CurveButton alt[4];
-    TextButton eqIn, phase;
+    TextButton eqIn, phase, chMode;
 };
 
 //==============================================================================
@@ -1474,11 +1536,6 @@ public:
     std::function<void (const MouseEvent&)> onDragStart, onDragMove, onDragEnd;
     DynPanel (N1081Processor& p, KnobLnF& l) : ModulePanel (p, l), vu (p)
     {
-        presets.setTextWhenNothingSelected ("PRESETS");
-        presets.onBuild = [this] { buildPresetMenu(); };
-        presets.onChange = [this] { const int id = presets.getSelectedId(); presets.setSelectedId (0, dontSendNotification); if (id > 0) presetChosen (id); };
-        addAndMakeVisible (presets);
-
         type.addItemList ({ "2254", "VCA", "88R" }, 1);
         type.getProperties().set ("button", true);
         type.setColour (ComboBox::textColourId, col::ink);
@@ -1487,8 +1544,10 @@ public:
         typeAtt = std::make_unique<AudioProcessorValueTreeState::ComboBoxAttachment> (proc.apvts, ids::cModel, type);
         type.onChange = [this] { layoutModel(); };
 
-        onOff (compIn, ids::cIn);
-        titleX = 14 + kSmallW + 8;
+        // compressor on / off: the word COMP in the lower right corner, at the height of the EQ's EQ
+        button (compIn, ids::cIn, "COMP");
+        compIn.getProperties().set ("lamp", true);
+        compIn.setTooltip ("Compressor on / off");
         addAndMakeVisible (vu);
         vu.setInterceptsMouseClicks (false, false);         // the header (VU included) drags the panel
         const char* vn[3] = { "IN", "OUT", "GR" };
@@ -1603,7 +1662,7 @@ public:
         flexKnob (gRel, "RELEASE", { { 10, "10ms" }, { 100, "100ms" }, { 1000, "1s" }, { 3000, "3s" } });
         flexKnob (gHyst, "HYST", every (0, 25, 5, 5, false));
 
-        for (auto* b : std::initializer_list<Button*> { &compIn, &kComp, &kFast, &kLimit, &vTone, &rFast, &rAuto, &rPad, &gIn, &gFast, &gPad, &gOrder })
+        for (auto* b : std::initializer_list<Button*> { &kComp, &kFast, &kLimit, &vTone, &rFast, &rAuto, &rPad, &gIn, &gFast, &gPad, &gOrder })
             b->getProperties().set ("text", true);
 
         arrows (14, 44);
@@ -1645,13 +1704,12 @@ public:
         rows.clear(); captions.clear();
         const int m = model();
         const int h = getHeight();
-        // header: ON, title and type on the left; the VU in the middle with IN / OUT / GR; presets on the right
-        compIn.setBounds (14, 13, kSmallW, kBtnH);
+        // header: title and type on the left; the VU in the middle with IN / OUT / GR
+        compIn.setBounds (kW - 20 - kBtnW, EqPanel::switchY (proc.compactEq, h), kBtnW, kBtnH);
         type.setBounds (14, 44, 66, 24);
         const int vh = 64, vw = 160, vx = (kW - vw) / 2 - 8, vy = 8;
         vu.setBounds (vx, vy, vw, vh);
         for (int i = 0; i < 3; ++i) vuKey[i].setBounds (vx + vw + 6, vy + i * 21, kSmallW, 21);
-        presets.setBounds (kW - 14 - 80, 13, 80, kBtnH);
 
         // INPUT first, the make-up / output last; every knob on its own and full size. A row's knobs share its width.
         const int x0 = 12, W = kW - 24;
@@ -1683,9 +1741,10 @@ public:
         const int gt = gy + gHead;
         gThr.setBounds (cellN (5, 0, gt, R)); gRange.setBounds (cellN (5, 1, gt, R));
         gRel.setBounds (cellN (5, 2, gt, R)); gHyst.setBounds (cellN (5, 3, gt, R));
+        // -40 dB and FAST at the top of the last column: COMP has the lower right corner
         const auto c4 = cellN (5, 4, gt, R);
-        gPad.setBounds (c4.getCentreX() - 28, c4.getCentreY() - 28, 56, 24);
-        gFast.setBounds (c4.getCentreX() - 28, c4.getCentreY() + 4, 56, 24);
+        if (compIn.getY() - gt >= 2 * 24 + 8) { gPad.setBounds (c4.getCentreX() - 28, gt + 2, 56, 24); gFast.setBounds (c4.getCentreX() - 28, gt + 28, 56, 24); }
+        else { gPad.setBounds (c4.getX() + 1, gt + 2, 50, 24); gFast.setBounds (c4.getX() + 53, gt + 2, 50, 24); }
 
         // bigger printed numbers (at least the EQ's), one size for the whole panel; every knob the same size
         const float np = jlimit (9.0f, 11.5f, (float) R * 0.12f);
@@ -1711,98 +1770,6 @@ private:
         const String t = gateFirst && gateFirst() ? "PRE" : "POST";
         if (gOrder.getButtonText() != t) gOrder.setButtonText (t);
         repaint (gateBar.expanded (4));
-    }
-    struct Preset { String name; std::vector<std::pair<const char*, float>> values; };
-    static const std::vector<Preset>& presetList()
-    {
-        static const std::vector<Preset> p = {
-            { "2254 - Vocal smooth",     { { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 6 }, { ids::kRatio, 2 }, { ids::kRec, 3 }, { ids::kGain, 3 }, { ids::kFast, 0 }, { ids::cSc, 2 }, { ids::cMix, 100 } } },
-            { "2254 - Drum bus glue",    { { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 8 }, { ids::kRatio, 1 }, { ids::kRec, 0 }, { ids::kGain, 2 }, { ids::kFast, 0 }, { ids::cSc, 3 }, { ids::cMix, 70 } } },
-            { "2254 - Bass even",        { { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 1 }, { ids::kLimLvl, 2 }, { ids::kLimRec, 1 }, { ids::kThr, 5 }, { ids::kRatio, 3 }, { ids::kRec, 1 }, { ids::kGain, 3 }, { ids::cSc, 0 }, { ids::cMix, 100 } } },
-            { "2254 - Mix bus",          { { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 10 }, { ids::kRatio, 0 }, { ids::kRec, 3 }, { ids::kGain, 1 }, { ids::kFast, 0 }, { ids::cSc, 3 }, { ids::cMix, 100 } } },
-            { "2254 - Parallel smash",   { { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 0 }, { ids::kRatio, 4 }, { ids::kRec, 0 }, { ids::kGain, 7 }, { ids::kFast, 1 }, { ids::cSc, 2 }, { ids::cMix, 35 } } },
-            { "2254 - Peak limiter",     { { ids::cModel, 0 }, { ids::kComp, 0 }, { ids::kLim, 1 }, { ids::kLimLvl, 3 }, { ids::kLimRec, 1 }, { ids::kFast, 1 }, { ids::kGain, 0 }, { ids::cMix, 100 } } },
-            { "VCA - Mix glue",          { { ids::cModel, 1 }, { ids::pThr, -18 }, { ids::pRatio, 2 }, { ids::pAtk, 30 }, { ids::pRel, 300 }, { ids::pMk, 2 }, { ids::pTone, 0 }, { ids::cSc, 3 }, { ids::cMix, 100 } } },
-        };
-        return p;
-    }
-    void applyPreset (const Preset& pr)
-    {
-        auto set = [this] (const char* id, float v) { if (auto* q = proc.apvts.getParameter (id)) { q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (v)); q->endChangeGesture(); } };
-        set (ids::cIn, 1); set (ids::cDrive, 0); set (ids::kAtk, 5.0f);
-        for (auto& v : pr.values) set (v.first, v.second);
-    }
-
-    // ---- user presets: the compressor and gate settings, one file each in Documents / BD Plugins / 1081+ Presets
-    static const std::vector<const char*>& dynIds()
-    {
-        static const std::vector<const char*> v { ids::cModel, ids::cIn, ids::cDrive, ids::cMix, ids::cSc, ids::kThr, ids::kRatio, ids::kRec, ids::kGain, ids::kAtk, ids::pWarm,
-            ids::kFast, ids::kComp, ids::kLim, ids::kLimLvl, ids::kLimRec, ids::pThr, ids::pRatio, ids::pAtk, ids::pRel, ids::pMk, ids::pTone,
-            ids::rThr, ids::rPad, ids::rRatio, ids::rFast, ids::rAtk, ids::rRel, ids::rAuto, ids::rGain,
-            ids::gIn, ids::gThr, ids::gPad, ids::gRange, ids::gFast, ids::gRel, ids::gHyst };
-        return v;
-    }
-    static File userDir() { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("1081+ Presets"); }
-    Array<File> userFiles() const
-    {
-        auto f = userDir().findChildFiles (File::findFiles, false, "*.xml");
-        struct ByName { static int compareElements (const File& a, const File& b) { return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()); } } cmp;
-        f.sort (cmp);
-        return f;
-    }
-    enum { kSave = 1, kFactory = 100, kUser = 1000, kDelete = 2000 };
-    void buildPresetMenu()
-    {
-        presets.clear (dontSendNotification);
-        auto* m = presets.getRootMenu();
-        m->addItem (kSave, "Save preset...");
-        user = userFiles();
-        PopupMenu del;
-        for (int i = 0; i < user.size(); ++i) del.addItem (kDelete + i, user[i].getFileNameWithoutExtension());
-        m->addSubMenu ("Delete preset", del, ! user.isEmpty());
-        m->addSectionHeader ("USER");
-        if (user.isEmpty()) m->addItem (-1, "(none yet)", false);
-        for (int i = 0; i < user.size(); ++i) m->addItem (kUser + i, user[i].getFileNameWithoutExtension());
-        m->addSectionHeader ("FACTORY");
-        const auto& list = presetList();
-        for (int i = 0; i < (int) list.size(); ++i) m->addItem (kFactory + i, list[(size_t) i].name);
-    }
-    void presetChosen (int id)
-    {
-        if (id == kSave) { askName(); return; }
-        if (id >= kDelete && id - kDelete < user.size()) { user[id - kDelete].moveToTrash(); return; }
-        if (id >= kUser && id - kUser < user.size()) { loadUser (user[id - kUser]); return; }
-        if (id >= kFactory && id - kFactory < (int) presetList().size()) applyPreset (presetList()[(size_t) (id - kFactory)]);
-    }
-    void askName()
-    {
-        auto* w = new AlertWindow ("Save preset", "Name of the compressor / gate preset:", MessageBoxIconType::NoIcon, this);
-        w->addTextEditor ("name", {});
-        w->addButton ("Save", 1, KeyPress (KeyPress::returnKey));
-        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
-        Component::SafePointer<DynPanel> safe (this);
-        w->enterModalState (true, ModalCallbackFunction::create ([safe, w] (int r) {
-            const auto name = File::createLegalFileName (w->getTextEditorContents ("name").trim());
-            if (r == 1 && safe != nullptr && name.isNotEmpty()) safe->saveUser (name);
-        }), true);
-    }
-    void saveUser (const String& name)
-    {
-        XmlElement x ("N1081DYN"); x.setAttribute ("name", name);
-        for (auto* id : dynIds()) if (auto* q = proc.apvts.getParameter (id)) {
-            auto* e = x.createNewChildElement ("P"); e->setAttribute ("id", id); e->setAttribute ("v", q->convertFrom0to1 (q->getValue()));
-        }
-        userDir().createDirectory();
-        x.writeTo (userDir().getChildFile (name + ".xml"));
-    }
-    void loadUser (const File& f)
-    {
-        auto x = XmlDocument::parse (f);
-        if (x == nullptr || ! x->hasTagName ("N1081DYN")) return;
-        for (auto* e : x->getChildWithTagNameIterator ("P"))
-            if (auto* q = proc.apvts.getParameter (e->getStringAttribute ("id"))) {
-                q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 ((float) e->getDoubleAttribute ("v"))); q->endChangeGesture();
-            }
     }
     int model() const { return jlimit (0, 2, type.getSelectedItemIndex()); }
     static constexpr const char* kWarmNames[7] = { "25%", "50%", "75%", "100%", "125%", "150%", "200%" };
@@ -1833,15 +1800,266 @@ private:
 
     VuMeter vu;
     TextButton vuKey[3];
-    PresetBox presets;
     ComboBox type;
-    Array<File> user;
     bool dragging = false;
     std::unique_ptr<AudioProcessorValueTreeState::ComboBoxAttachment> typeAtt;
     TextButton compIn, kComp, kFast, kLimit, vTone, rFast, rAuto, rPad, gIn, gFast, gPad, gOrder;
     FineKnob mixK, scK, drvK, kThr, kRatio, kAtkK, kRec, kGain, kLim, kLimRec, vThr, vRatio, vAtk, vRel, vMk,
              rThr, rRatio, rRel, rGain, gThr, gRange, gRel, gHyst;
     Rectangle<int> gateTitle, gateBar;
+};
+
+//==============================================================================
+// PRESETS for the whole strip: EQ only, compressor only, or the channel strip (EQ + compressor).
+// Factory presets, and user presets saved as one file each in Documents / BD Plugins / 1081+ Presets
+class StripPresets : public Component
+{
+public:
+    explicit StripPresets (N1081Processor& p) : proc (p)
+    {
+        box.setTextWhenNothingSelected ("PRESETS");
+        box.onBuild = [this] { buildMenu(); };
+        box.onChange = [this] { const int id = box.getSelectedId(); box.setSelectedId (0, dontSendNotification); if (id > 0) chosen (id); };
+        addAndMakeVisible (box);
+    }
+    void resized() override { box.setBounds (getLocalBounds()); }
+
+private:
+    enum Kind { KEq = 0, KComp = 1, KStrip = 2 };
+    using Values = std::vector<std::pair<const char*, float>>;
+    struct Preset { String name; Values values; };
+
+    static const std::vector<const char*>& eqIds()
+    {
+        static const std::vector<const char*> v { ids::eqIn, ids::inGain, ids::out, ids::hpf, ids::lpf,
+            ids::freq[0], ids::freq[1], ids::freq[2], ids::freq[3], ids::gain[0], ids::gain[1], ids::gain[2], ids::gain[3],
+            ids::alt[0], ids::alt[1], ids::alt[2], ids::alt[3], ids::q[0], ids::q[1], ids::q[2], ids::q[3] };
+        return v;
+    }
+    static const std::vector<const char*>& compIds()
+    {
+        static const std::vector<const char*> v { ids::cModel, ids::cIn, ids::cDrive, ids::cMix, ids::cSc, ids::kThr, ids::kRatio, ids::kRec, ids::kGain, ids::kAtk, ids::pWarm,
+            ids::kFast, ids::kComp, ids::kLim, ids::kLimLvl, ids::kLimRec, ids::pThr, ids::pRatio, ids::pAtk, ids::pRel, ids::pMk, ids::pTone,
+            ids::rThr, ids::rPad, ids::rRatio, ids::rFast, ids::rAtk, ids::rRel, ids::rAuto, ids::rGain,
+            ids::gIn, ids::gThr, ids::gPad, ids::gRange, ids::gFast, ids::gRel, ids::gHyst };
+        return v;
+    }
+    static std::vector<const char*> idsFor (int kind)
+    {
+        std::vector<const char*> v;
+        if (kind != KComp) v = eqIds();
+        if (kind != KEq) for (auto* i : compIds()) v.push_back (i);
+        if (kind == KStrip) { v.push_back (ids::phase); v.push_back (ids::chMode); }
+        return v;
+    }
+
+    // ---- factory presets
+    // EQ: every EQ control is set (the rest at its default). hpf / lpf: 0 = off, 1... = 27/47/82/150/270 Hz and 18k/12k/8k2/5k6/3k9.
+    // freq = index: LF 33/56/100/180/330, LOW MID 220 ... 1200, HIGH MID 1500 ... 8200, HF 3k3/4k7/6k8/10k/15k
+    struct EqSet { int hpf = 0, lpf = 0; int f[4] { 2, 4, 5, 3 }; float g[4] { 0, 0, 0, 0 }; bool alt[4] { false, false, false, false }; };
+    static Values eq (const EqSet& e)
+    {
+        Values v { { ids::eqIn, 1 }, { ids::inGain, 0 }, { ids::out, 0 }, { ids::hpf, (float) e.hpf }, { ids::lpf, (float) e.lpf } };
+        for (int b = 0; b < 4; ++b) {
+            v.push_back ({ ids::freq[b], (float) e.f[b] }); v.push_back ({ ids::gain[b], e.g[b] });
+            v.push_back ({ ids::alt[b], e.alt[b] ? 1.0f : 0.0f }); v.push_back ({ ids::q[b], 1.0f });
+        }
+        return v;
+    }
+    static Values join (Values a, const Values& b) { a.insert (a.end(), b.begin(), b.end()); return a; }
+
+    static EqSet eqVocal()    { EqSet e; e.hpf = 3; e.f[1] = 2; e.g[1] = -2; e.f[2] = 4; e.g[2] = 3; e.f[3] = 3; e.g[3] = 2; return e; }
+    static EqSet eqAir()      { EqSet e; e.hpf = 3; e.f[1] = 0; e.g[1] = -1.5f; e.f[3] = 4; e.g[3] = 4; return e; }
+    static EqSet eqKick()     { EqSet e; e.hpf = 1; e.f[0] = 1; e.g[0] = 4; e.alt[0] = true; e.f[1] = 3; e.g[1] = -4; e.alt[1] = true; e.f[2] = 4; e.g[2] = 3; return e; }
+    static EqSet eqSnare()    { EqSet e; e.hpf = 3; e.f[0] = 3; e.g[0] = 2; e.alt[0] = true; e.f[1] = 7; e.g[1] = -2; e.f[2] = 6; e.g[2] = 3; e.f[3] = 3; e.g[3] = 2; return e; }
+    static EqSet eqBass()     { EqSet e; e.hpf = 1; e.lpf = 2; e.f[0] = 2; e.g[0] = 3; e.f[1] = 1; e.g[1] = -3; e.f[2] = 0; e.g[2] = 3; return e; }
+    static EqSet eqAcoustic() { EqSet e; e.hpf = 3; e.f[1] = 0; e.g[1] = -3; e.f[2] = 3; e.g[2] = 2; e.f[3] = 4; e.g[3] = 2; return e; }
+    static EqSet eqElectric() { EqSet e; e.hpf = 3; e.lpf = 3; e.f[1] = 4; e.g[1] = -2; e.f[2] = 2; e.g[2] = 2; return e; }
+    static EqSet eqOverhead() { EqSet e; e.hpf = 4; e.f[1] = 4; e.g[1] = -2; e.f[3] = 3; e.g[3] = 3; return e; }
+    static EqSet eqPiano()    { EqSet e; e.hpf = 2; e.f[1] = 2; e.g[1] = -1.5f; e.f[2] = 5; e.g[2] = 1.5f; e.f[3] = 3; e.g[3] = 1.5f; return e; }
+    static EqSet eqDrumBus()  { EqSet e; e.f[0] = 2; e.g[0] = 2; e.f[1] = 4; e.g[1] = -1.5f; e.f[3] = 3; e.g[3] = 2; return e; }
+    static EqSet eqMixBus()   { EqSet e; e.f[0] = 1; e.g[0] = 1; e.f[3] = 4; e.g[3] = 1.5f; return e; }
+    static EqSet eqPhone()    { EqSet e; e.hpf = 5; e.lpf = 5; e.f[2] = 0; e.g[2] = 6; e.alt[2] = true; return e; }
+
+    // compressor: COMP on, clean INPUT at 0 dB, 2254 attack at the original 5 ms; the rest as listed
+    static Values comp (Values v) { return join ({ { ids::cIn, 1 }, { ids::cDrive, 0 }, { ids::kAtk, 5.0f }, { ids::cMix, 100 } }, v); }
+    static Values cVocal2254()  { return comp ({ { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 6 }, { ids::kRatio, 2 }, { ids::kRec, 3 }, { ids::kGain, 3 }, { ids::kFast, 0 }, { ids::cSc, 2 } }); }
+    static Values cDrum2254()   { return comp ({ { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 8 }, { ids::kRatio, 1 }, { ids::kRec, 0 }, { ids::kGain, 2 }, { ids::kFast, 0 }, { ids::cSc, 3 }, { ids::cMix, 70 } }); }
+    static Values cBass2254()   { return comp ({ { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 1 }, { ids::kLimLvl, 2 }, { ids::kLimRec, 1 }, { ids::kThr, 5 }, { ids::kRatio, 3 }, { ids::kRec, 1 }, { ids::kGain, 3 }, { ids::cSc, 0 } }); }
+    static Values cMix2254()    { return comp ({ { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 10 }, { ids::kRatio, 0 }, { ids::kRec, 3 }, { ids::kGain, 1 }, { ids::kFast, 0 }, { ids::cSc, 3 } }); }
+    static Values cSmash2254()  { return comp ({ { ids::cModel, 0 }, { ids::kComp, 1 }, { ids::kLim, 0 }, { ids::kThr, 0 }, { ids::kRatio, 4 }, { ids::kRec, 0 }, { ids::kGain, 7 }, { ids::kFast, 1 }, { ids::cSc, 2 }, { ids::cMix, 35 } }); }
+    static Values cLimit2254()  { return comp ({ { ids::cModel, 0 }, { ids::kComp, 0 }, { ids::kLim, 1 }, { ids::kLimLvl, 3 }, { ids::kLimRec, 1 }, { ids::kFast, 1 }, { ids::kGain, 0 } }); }
+    static Values cGlueVca()    { return comp ({ { ids::cModel, 1 }, { ids::pThr, -18 }, { ids::pRatio, 2 }, { ids::pAtk, 30 }, { ids::pRel, 300 }, { ids::pMk, 2 }, { ids::pTone, 0 }, { ids::cSc, 3 } }); }
+    static Values cVocalVca()   { return comp ({ { ids::cModel, 1 }, { ids::pThr, -24 }, { ids::pRatio, 3 }, { ids::pAtk, 5 }, { ids::pRel, 150 }, { ids::pMk, 4 }, { ids::pTone, 0 }, { ids::cSc, 2 } }); }
+    static Values cDrumVca()    { return comp ({ { ids::cModel, 1 }, { ids::pThr, -20 }, { ids::pRatio, 4 }, { ids::pAtk, 30 }, { ids::pRel, 100 }, { ids::pMk, 3 }, { ids::pTone, 1 }, { ids::pWarm, 3 }, { ids::cSc, 3 }, { ids::cMix, 70 } }); }
+    static Values cVocal88()    { return comp ({ { ids::cModel, 2 }, { ids::rPad, 0 }, { ids::rThr, -5 }, { ids::rRatio, 3 }, { ids::rFast, 0 }, { ids::rRel, 200 }, { ids::rAuto, 1 }, { ids::rGain, 4 }, { ids::cSc, 2 } }); }
+    static Values cSnare88()    { return comp ({ { ids::cModel, 2 }, { ids::rPad, 0 }, { ids::rThr, 0 }, { ids::rRatio, 6 }, { ids::rFast, 1 }, { ids::rRel, 100 }, { ids::rAuto, 0 }, { ids::rGain, 5 }, { ids::cSc, 1 } }); }
+    static Values cBass88()     { return comp ({ { ids::cModel, 2 }, { ids::rPad, 0 }, { ids::rThr, -5 }, { ids::rRatio, 4 }, { ids::rFast, 0 }, { ids::rRel, 300 }, { ids::rAuto, 0 }, { ids::rGain, 4 }, { ids::cSc, 0 } }); }
+    static Values cMix88()      { return comp ({ { ids::cModel, 2 }, { ids::rPad, 0 }, { ids::rThr, 5 }, { ids::rRatio, 2 }, { ids::rFast, 0 }, { ids::rRel, 300 }, { ids::rAuto, 1 }, { ids::rGain, 2 }, { ids::cSc, 3 } }); }
+    // channel strip: EQ + compressor, stereo, phase normal, gate off unless listed
+    static Values strip (const EqSet& e, const Values& c, Values extra = {})
+    {
+        return join (join (join (eq (e), c), { { ids::gIn, 0 }, { ids::phase, 0 }, { ids::chMode, 0 } }), extra);
+    }
+
+    static const std::vector<Preset>& factory (int kind)
+    {
+        static const std::vector<Preset> e = {
+            { "Vocal presence", eq (eqVocal()) },   { "Vocal air", eq (eqAir()) },        { "Kick punch", eq (eqKick()) },
+            { "Snare crack", eq (eqSnare()) },      { "Bass definition", eq (eqBass()) }, { "Acoustic guitar", eq (eqAcoustic()) },
+            { "Electric guitar", eq (eqElectric()) }, { "Drum overheads", eq (eqOverhead()) }, { "Piano", eq (eqPiano()) },
+            { "Drum bus", eq (eqDrumBus()) },       { "Mix bus sheen", eq (eqMixBus()) }, { "Telephone", eq (eqPhone()) },
+            { "Flat", eq (EqSet()) } };
+        static const std::vector<Preset> c = {
+            { "2254 - Vocal smooth", cVocal2254() }, { "2254 - Drum bus glue", cDrum2254() }, { "2254 - Bass even", cBass2254() },
+            { "2254 - Mix bus", cMix2254() },        { "2254 - Parallel smash", cSmash2254() }, { "2254 - Peak limiter", cLimit2254() },
+            { "VCA - Mix glue", cGlueVca() },        { "VCA - Vocal", cVocalVca() },           { "VCA - Drum bus vintage", cDrumVca() },
+            { "88R - Vocal", cVocal88() },           { "88R - Snare", cSnare88() },             { "88R - Bass", cBass88() },
+            { "88R - Mix bus", cMix88() } };
+        static const std::vector<Preset> s = {
+            { "Lead vocal (88R)", strip (eqVocal(), cVocal88()) },
+            { "Vocal smooth (2254)", strip (eqAir(), cVocal2254()) },
+            { "Kick (88R + gate)", strip (eqKick(), cSnare88(), { { ids::gIn, 1 }, { ids::gPad, 0 }, { ids::gThr, -10 }, { ids::gRange, 30 }, { ids::gRel, 120 }, { ids::gHyst, 3 }, { ids::gFast, 1 } }) },
+            { "Snare (88R + gate)", strip (eqSnare(), cSnare88(), { { ids::gIn, 1 }, { ids::gPad, 0 }, { ids::gThr, -8 }, { ids::gRange, 20 }, { ids::gRel, 150 }, { ids::gHyst, 3 }, { ids::gFast, 1 } }) },
+            { "Bass (2254)", strip (eqBass(), cBass2254()) },
+            { "Acoustic guitar (VCA)", strip (eqAcoustic(), cVocalVca()) },
+            { "Electric guitar (88R)", strip (eqElectric(), cBass88()) },
+            { "Piano (2254)", strip (eqPiano(), cMix2254()) },
+            { "Drum bus (2254)", strip (eqDrumBus(), cDrum2254()) },
+            { "Drum bus vintage (VCA)", strip (eqDrumBus(), cDrumVca()) },
+            { "Mix bus (88R)", strip (eqMixBus(), cMix88()) } };
+        return kind == KEq ? e : kind == KComp ? c : s;
+    }
+
+    void apply (const Values& v)
+    {
+        for (auto& x : v)
+            if (auto* q = proc.apvts.getParameter (x.first)) { q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (x.second)); q->endChangeGesture(); }
+    }
+
+    // ---- user presets (older compressor / gate presets open as compressor presets)
+    static File userDir() { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("1081+ Presets"); }
+    static int kindOf (const File& f)
+    {
+        auto x = XmlDocument::parse (f);
+        if (x == nullptr) return -1;
+        if (x->hasTagName ("N1081DYN")) return KComp;
+        if (x->hasTagName ("N1081PRESET")) return jlimit (0, 2, x->getIntAttribute ("kind", KStrip));
+        return -1;
+    }
+    void scanUser()
+    {
+        for (auto& u : user) u.clear();
+        auto f = userDir().findChildFiles (File::findFiles, false, "*.xml");
+        struct ByName { static int compareElements (const File& a, const File& b) { return a.getFileNameWithoutExtension().compareNatural (b.getFileNameWithoutExtension()); } } cmp;
+        f.sort (cmp);
+        for (auto& x : f) { const int k = kindOf (x); if (k >= 0) user[k].add (x); }
+    }
+    enum { kSave = 1, kFactory = 100, kUser = 1000, kDelete = 3000, kStride = 300 };
+    void buildMenu()
+    {
+        box.clear (dontSendNotification);
+        scanUser();
+        auto* m = box.getRootMenu();
+        const char* names[3] = { "EQ", "Compressor", "Channel strip (EQ + compressor)" };
+        for (int k = 0; k < 3; ++k) {
+            PopupMenu sub;
+            sub.addSectionHeader ("FACTORY");
+            const auto& list = factory (k);
+            for (int i = 0; i < (int) list.size(); ++i) sub.addItem (kFactory + k * kStride + i, list[(size_t) i].name);
+            sub.addSectionHeader ("USER");
+            if (user[k].isEmpty()) sub.addItem (-1, "(none yet)", false);
+            for (int i = 0; i < user[k].size(); ++i) sub.addItem (kUser + k * kStride + i, user[k][i].getFileNameWithoutExtension());
+            m->addSubMenu (names[k], sub);
+        }
+        m->addSeparator();
+        m->addItem (kSave + KEq, "Save EQ preset...");
+        m->addItem (kSave + KComp, "Save compressor preset...");
+        m->addItem (kSave + KStrip, "Save channel strip preset...");
+        PopupMenu del; bool any = false;
+        for (int k = 0; k < 3; ++k)
+            for (int i = 0; i < user[k].size(); ++i) { del.addItem (kDelete + k * kStride + i, user[k][i].getFileNameWithoutExtension()); any = true; }
+        m->addSubMenu ("Delete preset", del, any);
+    }
+    void chosen (int id)
+    {
+        if (id >= kSave && id <= kSave + 2) { askName (id - kSave); return; }
+        auto split = [] (int v, int base, int& k, int& i) { k = (v - base) / kStride; i = (v - base) % kStride; return k >= 0 && k < 3; };
+        int k = 0, i = 0;
+        if (id >= kDelete) { if (split (id, kDelete, k, i) && i < user[k].size()) user[k][i].moveToTrash(); return; }
+        if (id >= kUser)   { if (split (id, kUser, k, i) && i < user[k].size()) loadUser (user[k][i]); return; }
+        if (id >= kFactory && split (id, kFactory, k, i) && i < (int) factory (k).size()) apply (factory (k)[(size_t) i].values);
+    }
+    void askName (int kind)
+    {
+        const char* what[3] = { "EQ", "compressor", "channel strip" };
+        auto* w = new AlertWindow ("Save preset", "Name of the " + String (what[kind]) + " preset:", MessageBoxIconType::NoIcon, this);
+        w->addTextEditor ("name", {});
+        w->addButton ("Save", 1, KeyPress (KeyPress::returnKey));
+        w->addButton ("Cancel", 0, KeyPress (KeyPress::escapeKey));
+        Component::SafePointer<StripPresets> safe (this);
+        w->enterModalState (true, ModalCallbackFunction::create ([safe, w, kind] (int r) {
+            const auto name = File::createLegalFileName (w->getTextEditorContents ("name").trim());
+            if (r == 1 && safe != nullptr && name.isNotEmpty()) safe->saveUser (name, kind);
+        }), true);
+    }
+    void saveUser (const String& name, int kind)
+    {
+        XmlElement x ("N1081PRESET"); x.setAttribute ("name", name); x.setAttribute ("kind", kind);
+        for (auto* id : idsFor (kind)) if (auto* q = proc.apvts.getParameter (id)) {
+            auto* e = x.createNewChildElement ("P"); e->setAttribute ("id", id); e->setAttribute ("v", q->convertFrom0to1 (q->getValue()));
+        }
+        userDir().createDirectory();
+        x.writeTo (userDir().getChildFile (name + ".xml"));
+    }
+    void loadUser (const File& f)
+    {
+        auto x = XmlDocument::parse (f);
+        if (x == nullptr) return;
+        for (auto* e : x->getChildWithTagNameIterator ("P"))
+            if (auto* q = proc.apvts.getParameter (e->getStringAttribute ("id"))) {
+                q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 ((float) e->getDoubleAttribute ("v"))); q->endChangeGesture();
+            }
+    }
+
+    N1081Processor& proc;
+    PresetBox box;
+    Array<File> user[3];
+};
+
+// settings: a small gear, light grey, brighter on hover
+struct GearButton : public Button
+{
+    GearButton() : Button ("Settings") { setTooltip ("Settings"); }
+    void paintButton (Graphics& g, bool over, bool down) override
+    {
+        const auto r = getLocalBounds().toFloat().reduced (2.0f);
+        const auto c = r.getCentre(); const float ro = jmin (r.getWidth(), r.getHeight()) * 0.5f, ri = ro * 0.74f;
+        Path p; const int teeth = 8;
+        for (int i = 0; i < teeth * 2; ++i) {
+            const float a0 = MathConstants<float>::twoPi * (float) i / (teeth * 2), a1 = MathConstants<float>::twoPi * (float) (i + 1) / (teeth * 2);
+            const float rr = (i % 2 == 0) ? ro : ri;
+            const auto p0 = c.getPointOnCircumference (rr, a0 + 0.06f), p1 = c.getPointOnCircumference (rr, a1 - 0.06f);
+            if (i == 0) p.startNewSubPath (p0); else p.lineTo (p0);
+            p.lineTo (p1);
+        }
+        p.closeSubPath();
+        p.addEllipse (Rectangle<float> (ro * 0.7f, ro * 0.7f).withCentre (c));
+        p.setUsingNonZeroWinding (false);
+        g.setColour (down ? col::dim.darker (0.2f) : over ? col::legend : col::dim);
+        g.fillPath (p);
+    }
+};
+
+// zoom: just the percentage; mouse wheel = 10 % steps, click = list
+struct ZoomButton : public TextButton
+{
+    std::function<void (int)> onWheel;
+    void mouseWheelMove (const MouseEvent&, const MouseWheelDetails& w) override
+    {
+        const float d = std::abs (w.deltaY) > std::abs (w.deltaX) ? w.deltaY : -w.deltaX;
+        if (d != 0 && onWheel) onWheel ((d > 0) != w.isReversed ? 1 : -1);
+    }
 };
 
 //==============================================================================
@@ -1867,9 +2085,10 @@ struct SwapButton : public Button
 class N1081Editor : public AudioProcessorEditor, private Timer
 {
 public:
-    explicit N1081Editor (N1081Processor& p) : AudioProcessorEditor (p), proc (p), eq (p, lnf), dyn (p, lnf)
+    explicit N1081Editor (N1081Processor& p) : AudioProcessorEditor (p), proc (p), eq (p, lnf), dyn (p, lnf), presets (p)
     {
-        addAndMakeVisible (eq); addChildComponent (dyn);
+        proc.compOpen = true;                                                    // the dynamics panel is always there
+        addAndMakeVisible (eq); addAndMakeVisible (dyn);
         eq.onMove  = [this] (int d) { if (proc.compOpen) placeDyn (d > 0); };     // EQ right -> dynamics left
         dyn.onMove = [this] (int d) { placeDyn (d < 0); };
         dyn.gateFirst = [this] { int o[3]; proc.currentOrder (o); return pos (o, ModGate) < pos (o, ModComp); };
@@ -1884,18 +2103,16 @@ public:
             placeDyn (left); resized();
         };
         dyn.onGateOrder = [this] { int o[3]; proc.currentOrder (o); setOrder (pos (o, ModComp) < pos (o, ModEq), ! dyn.gateFirst()); };
-        for (auto* b : { &zoomOut, &zoomIn, &zoomPct, &settings, &dynBtn }) {
-            b->getProperties().set ("flat", true); b->setLookAndFeel (&lnf); addAndMakeVisible (*b);
-        }
-        zoomOut.setButtonText ("-"); zoomIn.setButtonText ("+"); settings.setButtonText ("SETTINGS");
-        zoomOut.onClick = [this] { setScale (scale - 0.1f); };
-        zoomIn.onClick  = [this] { setScale (scale + 0.1f); };
+        // upper right: zoom (just the %, mouse wheel) and the settings gear; the presets under them
+        zoomPct.getProperties().set ("text", true); zoomPct.setLookAndFeel (&lnf); addAndMakeVisible (zoomPct);
+        zoomPct.setTooltip ("Zoom: mouse wheel, or click for a list");
         zoomPct.onClick = [this] { zoomMenu(); };
+        zoomPct.onWheel = [this] (int d) { setScale (scale + 0.1f * (float) d); };
+        addAndMakeVisible (settings);
         settings.onClick = [this] { settingsMenu(); };
-        dynBtn.setTooltip ("Show / hide the compressor and gate (lit when either is on)");
+        presets.setLookAndFeel (&lnf); addAndMakeVisible (presets);
         addChildComponent (swap);
         swap.onClick = [this] { int o[3]; proc.currentOrder (o); placeDyn (! (pos (o, ModComp) < pos (o, ModEq))); };
-        dynBtn.onClick = [this] { proc.compOpen = ! proc.compOpen; applySize(); };
         scale = jlimit (0.6f, 2.0f, proc.uiScale);
         lastState = proc.uiStateVersion.load();
         setResizable (true, true);
@@ -1904,7 +2121,7 @@ public:
         timerCallback();
         startTimerHz (30);
     }
-    ~N1081Editor() override { for (auto* b : { &zoomOut, &zoomIn, &zoomPct, &settings, &dynBtn }) b->setLookAndFeel (nullptr); }
+    ~N1081Editor() override { zoomPct.setLookAndFeel (nullptr); presets.setLookAndFeel (nullptr); }
 
     void resized() override
     {
@@ -1922,12 +2139,10 @@ public:
         // header tools: exactly the OUTPUT column's x and width
         const auto a = eq.toolArea().translated (eqX, 0);
         const int h = 22, gap = 6;
-        auto place = [&] (Button& b, Rectangle<int> r) { b.setBounds (r); b.setTransform (t); };
-        place (zoomOut, { a.getX(), a.getY(), 24, h });
-        place (zoomPct, { a.getX() + 27, a.getY(), a.getWidth() - 54, h });
-        place (zoomIn,  { a.getRight() - 24, a.getY(), 24, h });
-        place (settings, { a.getX(), a.getY() + (h + gap), a.getWidth(), h });
-        place (dynBtn,   { a.getX(), a.getY() + 2 * (h + gap), a.getWidth(), h });
+        auto place = [&] (Component& b, Rectangle<int> r) { b.setBounds (r); b.setTransform (t); };
+        place (settings, { a.getRight() - h, a.getY(), h, h });                       // gear in the corner
+        place (zoomPct,  { a.getRight() - h - 4 - 48, a.getY(), 48, h });            // the % just left of it
+        place (presets,  { a.getX(), a.getY() + (h + gap), a.getWidth(), 26 });
         zoomPct.setButtonText (String ((int) std::round (scale * 100.0f)) + "%");
     }
 
@@ -1990,10 +2205,7 @@ private:
     }
     void timerCallback() override
     {
-        const bool on = proc.apvts.getRawParameterValue (ids::cIn)->load() > 0.5f || proc.apvts.getRawParameterValue (ids::gIn)->load() > 0.5f;
-        const String t = "DYNAMICS";
-        if (dynBtn.getButtonText() != t) dynBtn.setButtonText (t);
-        dynBtn.setToggleState (on, dontSendNotification);
+        eq.syncEqIn();
         const int ord = (int) proc.apvts.getRawParameterValue (ids::order)->load();
         if (ord != lastOrder) { lastOrder = ord; resized(); }
         const int st = proc.uiStateVersion.load();
@@ -2004,7 +2216,9 @@ private:
     KnobLnF lnf;
     EqPanel eq;
     DynPanel dyn;
-    TextButton zoomOut, zoomIn, zoomPct, settings, dynBtn;
+    StripPresets presets;
+    ZoomButton zoomPct;
+    GearButton settings;
     SwapButton swap;
     TooltipWindow tips { this, 700 };
     float scale = 1.0f; bool ready = false; int lastOrder = -1, lastState = 0, dragX0 = 0, dragM0 = 0;
