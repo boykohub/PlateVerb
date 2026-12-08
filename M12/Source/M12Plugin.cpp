@@ -427,10 +427,29 @@ static void equalise (const std::vector<Knob*>& ks)
 //==============================================================================
 // ZONES: MIDI only. Which channel and keys go to which voices, transposed. Several zones may cover the same keys:
 // give each its own transpose and voices, and one key plays a chord that rotates through the voices.
+// a voice's patch: MAIN (the panel's patch) or its own, picked from the library. Click for the menu.
+class PatchKey : public Component
+{
+public:
+    std::function<void()> onClick; String text; bool own = false, editing = false;
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get(); auto r = getLocalBounds().toFloat().reduced (1.0f);
+        g.setColour (Colours::black.withAlpha (0.4f)); g.fillRoundedRectangle (r.translated (0, 1.0f), 4);
+        g.setGradientFill (ColourGradient (L.vfdBg.brighter (0.25f), 0, r.getY(), L.vfdBg, 0, r.getBottom(), false)); g.fillRoundedRectangle (r, 4);
+        g.setColour (editing ? L.lit : (own ? L.vfd : L.vfd.withAlpha (0.45f))); g.setFont (uiFont (10.5f, 2));
+        g.drawFittedText (text, getLocalBounds().reduced (4, 0), Justification::centred, 1, 0.7f);
+        g.setColour (Colours::black.withAlpha (0.8f)); g.drawRoundedRectangle (r, 4, 1.0f);
+        if (isMouseOver()) { g.setColour (L.vfd.withAlpha (0.5f)); g.drawRoundedRectangle (r.expanded (0.5f), 4, 1.0f); }
+    }
+    void mouseUp (const MouseEvent&) override { if (onClick) onClick(); }
+    void mouseEnter (const MouseEvent&) override { repaint(); } void mouseExit (const MouseEvent&) override { repaint(); }
+};
+
 class ZonesPage : public Page
 {
 public:
-    explicit ZonesPage (M12Processor& p) : Page ("ZONES  -  VOICES", 1220, 570), proc (p), at (p.apvts)
+    explicit ZonesPage (M12Processor& p) : Page ("ZONES  -  VOICES  -  MULTI PATCH", 1500, 690), proc (p), at (p.apvts)
     {
         for (int z = 0; z < m12::kZones; ++z) {
             on[z].setButtonText ("ON"); addAndMakeVisible (on[z]); at.toggle (on[z], zid (z, "on"));
@@ -444,13 +463,16 @@ public:
             addAndMakeVisible (vz[v]); at.box (vz[v], vid (v, "zone"));
             vt[v].fmt = [] (int x) { return (x > 0 ? "+" : "") + String (x) + " st"; }; addAndMakeVisible (vt[v]); at.slider (vt[v], vid (v, "trans"));
             vd[v].fmt = [] (int x) { return (x > 0 ? "+" : "") + String (x) + " ct"; }; addAndMakeVisible (vd[v]); at.slider (vd[v], vid (v, "det"));
-            pan[v].name = "VOICE " + String (v + 1); pan[v].marks = { { 0.0f, "L" }, { 0.25f, "" }, { 0.5f, "C" }, { 0.75f, "" }, { 1.0f, "R" } };
+            vv[v].fmt = [] (int x) { return x == 0 ? String ("0 dB") : (x > 0 ? "+" : "") + String (x) + " dB"; }; addAndMakeVisible (vv[v]); at.slider (vv[v], vid (v, "vol"));
+            addAndMakeVisible (pk[v]); pk[v].onClick = [this, v] { patchMenu (v); }; pk[v].text = "MAIN";
+            pan[v].name = "PAN"; pan[v].marks = { { 0.0f, "L" }, { 0.25f, "" }, { 0.5f, "C" }, { 0.75f, "" }, { 1.0f, "R" } };
             addAndMakeVisible (pan[v]); at.slider (pan[v], vid (v, "pan"));
         }
     }
     float lights[m12::kVoices] {};
     void layoutPage() override
     {
+        refreshPatchKeys();
         const int x0 = box.getX() + 16, w = box.getWidth() - 32;
         Rectangle<int> zr (x0, box.getY() + 52, w, 236); heads.push_back ({ "ZONES  -  MIDI CHANNEL, KEYS, VOICE ASSIGNMENT, TRANSPOSE", zr });
         const int zw = (w - 16) / m12::kZones;
@@ -465,18 +487,21 @@ public:
             tr[z].setBounds (zx + 8, y + 142, cw, 22);
             countArea[z] = { zx, y + 172, zw, 14 };
         }
-        Rectangle<int> vr (x0, zr.getBottom() + 10, w, 232); heads.push_back ({ "VOICES  -  ZONE, TRANSPOSE, DETUNE, PAN", vr });
+        Rectangle<int> vr (x0, zr.getBottom() + 10, w, 342); heads.push_back ({ "VOICES  -  PATCH, ZONE, TRANSPOSE, DETUNE, VOLUME, PAN", vr });
         const int vw = (w - 8) / m12::kVoices;
         for (int v = 0; v < m12::kVoices; ++v) {
             const int vx = vr.getX() + 4 + v * vw;
-            vz[v].setBounds (vx + 4, vr.getY() + 28, vw - 8, 22);
-            vt[v].setBounds (vx + 4, vr.getY() + 56, vw - 8, 22);
-            vd[v].setBounds (vx + 4, vr.getY() + 84, vw - 8, 22);
-            pan[v].setBounds (vx, vr.getY() + 110, vw, vr.getHeight() - 112);
+            labels.push_back ({ "VOICE " + String (v + 1), { vx, vr.getY() + 26, vw, 12 } });
+            pk[v].setBounds (vx + 4, vr.getY() + 42, vw - 8, 26);
+            vz[v].setBounds (vx + 4, vr.getY() + 76, vw - 8, 22);
+            vt[v].setBounds (vx + 4, vr.getY() + 104, vw - 8, 22);
+            vd[v].setBounds (vx + 4, vr.getY() + 132, vw - 8, 22);
+            vv[v].setBounds (vx + 4, vr.getY() + 160, vw - 8, 22);
+            pan[v].setBounds (vx, vr.getY() + 188, vw, vr.getHeight() - 190);
             pan[v].led = &lights[v];
         }
         std::vector<Knob*> ks; for (auto& k : pan) ks.push_back (&k); equalise (ks);
-        helpArea = { x0, vr.getBottom() + 6, w, 30 };
+        helpArea = { x0, vr.getBottom() + 6, w, 34 };
     }
     void paintExtra (Graphics& g) override
     {
@@ -488,15 +513,48 @@ public:
             g.drawText (c == 0 ? String ("NO VOICES - SET BELOW") : String (c) + (c == 1 ? " VOICE" : " VOICES"), countArea[z], Justification::centred, false);
         }
         g.setColour (L.dim); g.setFont (uiFont (11.0f, 1));
-        g.drawFittedText ("Zones only route MIDI to the voices; all voices play the same sound. For a chord from one key, let several zones cover the same keys "
-                          "and channel, each with its own transpose and voices: in ROTATE every new note moves on to the next voices.", helpArea, Justification::centred, 2);
+        g.drawFittedText ("PATCH: MAIN plays the panel's sound; or give a voice its own patch from the library (up to 12 different). EDIT puts that voice's patch on the panel. "
+                          "With ROTATE and different patches on the voices of a zone, every new note gets the next sound. Several zones on the same keys, each with its own transpose, play chords from one key.",
+                          helpArea, Justification::centred, 2);
     }
 private:
     M12Processor& proc; Attach at;
     Word on[m12::kZones]; Box ch[m12::kZones], as[m12::kZones], vz[m12::kVoices];
     DragBox lo[m12::kZones], hi[m12::kZones], tr[m12::kZones], vt[m12::kVoices], vd[m12::kVoices];
     Knob pan[m12::kVoices];
+    DragBox vv[m12::kVoices]; PatchKey pk[m12::kVoices];
     Rectangle<int> countArea[m12::kZones], helpArea;
+public:
+    void refreshPatchKeys()
+    {
+        for (int v = 0; v < m12::kVoices; ++v) {
+            const bool own = proc.hasOwnPatch (v), ed = proc.editTarget.load() == v;
+            const String t = own ? proc.voicePatchName (v) : String ("MAIN");
+            if (pk[v].text != t || pk[v].own != own || pk[v].editing != ed) { pk[v].text = t; pk[v].own = own; pk[v].editing = ed; pk[v].repaint(); }
+        }
+    }
+private:
+    void patchMenu (int v)
+    {
+        PopupMenu m;
+        m.addItem (1, "MAIN (the panel's sound)", true, ! proc.hasOwnPatch (v));
+        m.addItem (2, "COPY OF THE PANEL'S SOUND NOW");
+        if (proc.hasOwnPatch (v)) m.addItem (3, "EDIT THIS VOICE'S PATCH ON THE PANEL", true, proc.editTarget.load() == v);
+        m.addSeparator();
+        std::map<String, PopupMenu> cats; StringArray order;
+        for (int i = 0; i < (int) proc.library.size(); ++i) {
+            const auto& e = proc.library[(size_t) i]; if (! order.contains (e.category)) order.add (e.category);
+            cats[e.category].addItem (1000 + i, (e.number >= 0 ? String (e.number).paddedLeft ('0', 2) + "  " : String()) + e.name);
+        }
+        for (auto& c : order) m.addSubMenu (c, cats[c]);
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&pk[v]), [this, v] (int r) {
+            if (r == 1) proc.clearVoicePatch (v);
+            else if (r == 2) { auto p = proc.panelPatch(); const String nm = proc.currentName.isEmpty() ? String ("PANEL") : proc.currentName; proc.setVoicePatch (v, p, nm); }
+            else if (r == 3) proc.setEditTarget (proc.editTarget.load() == v ? -1 : v);
+            else if (r >= 1000) proc.setVoicePatch (v, proc.patchOfEntry (r - 1000), proc.library[(size_t) (r - 1000)].name);
+            refreshPatchKeys();
+        });
+    }
 };
 
 //==============================================================================
@@ -1138,6 +1196,7 @@ public:
             m.showMenuAsync (PopupMenu::Options().withTargetComponent (&outDrv), [this] (int r) {
                 if (r > 0) if (auto* q = proc.apvts.getParameter ("outchar")) { q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 ((float) (r - 1))); q->endChangeGesture(); } });
         };
+        knob (cards, "VOICE CARDS", zeroTen(), "vcard"); cards.setTooltip ("How different the 12 voice cards are: filter trim, resonance, level and envelope timing. Tuning is not touched.");
         knob (spread, "SPREAD", zeroTen(), "spread"); spread.setTooltip ("Spreads the voices left and right, on top of each voice's own pan");
         knob (master, "MASTER", { { 0.0f, "-24" }, { 0.2f, "-18" }, { 0.4f, "-12" }, { 0.6f, "-6" }, { 0.8f, "0" }, { 1.0f, "+6" } }, "master");
         // effects
@@ -1168,6 +1227,8 @@ public:
         knob (rvDamp, "DAMP", pctProp (rangeOf ("rvdamp"), { 1000, 3000, 6000, 12000, 20000 }, [] (float v) { return String ((int) (v / 1000)) + "k"; }), "rvdamp");
         knob (rvMix, "MIX", pctMarks(), "rvmix");
 
+        backKey.setButtonText ("BACK TO MAIN"); content.addChildComponent (backKey); backKey.onClick = [this] { proc.setEditTarget (-1); };
+        backKey.setTooltip ("The panel is editing one voice's own patch. Back to the main patch.");
         for (Component* d : { (Component*) &envDisp, (Component*) &lfoDisp, (Component*) &fltDisp, (Component*) &trkDisp, (Component*) &rmpDisp }) content.addAndMakeVisible (d);
         for (auto* w : { &pageKey[0], &pageKey[1], &pageKey[2], &pageKey[3], &settingsKey, &zoomOut, &zoomIn, &zoomPct, &prev, &next, &browseKey }) w->flat = true;
         for (auto& row : selKey) for (auto& w : row) w.flat = true;
@@ -1287,6 +1348,7 @@ private:
         const int pad = 12, R = 108, head = 26;
         // header
         prev.setBounds (318, 14, 24, 28); nameBox.setBounds (346, 13, 340, 30); next.setBounds (690, 14, 24, 28); browseKey.setBounds (722, 14, 74, 28);
+        backKey.setBounds (1250, 16, 110, 24);
         int x = 830; const int kw[4] = { 70, 62, 70, 44 };
         for (int i = 0; i < 4; ++i) { pageKey[i].setBounds (x, 14, kw[i], 28); x += kw[i] + 8; }
         zoomOut.setBounds (kW - 226, 14, 22, 28); zoomPct.setBounds (kW - 202, 14, 46, 28); zoomIn.setBounds (kW - 154, 14, 22, 28);
@@ -1367,8 +1429,9 @@ private:
             trkDisp.setBounds (ts.getX() + 10, y + 76, 130, h4 - 84);
             for (int i = 0; i < 5; ++i) tK[i].setBounds (ts.getX() + 150 + i * 120, y + head, 120, R);
             Rectangle<int> os (ts.getRight() + pad, y, kW - pad - ts.getRight() - pad, h4); S.push_back ({ "OUTPUT", os, &Look::cOut });
-            const int ow = (os.getWidth() - 12) / 3;
-            outDrv.setBounds (os.getX() + 6, y + head, ow, R - 6); spread.setBounds (os.getX() + 6 + ow, y + head, ow, R); master.setBounds (os.getX() + 6 + 2 * ow, y + head, ow, R);
+            const int ow = (os.getWidth() - 12) / 4;
+            outDrv.setBounds (os.getX() + 6, y + head, ow, R - 6); spread.setBounds (os.getX() + 6 + ow, y + head, ow, R);
+            cards.setBounds (os.getX() + 6 + 2 * ow, y + head, ow, R); master.setBounds (os.getX() + 6 + 3 * ow, y + head, ow, R);
             content.outCharArea = { os.getX() + 6, y + h4 - 16, ow, 13 };
         }
         // row 5: effects (slate)
@@ -1394,10 +1457,10 @@ private:
         for (auto* k : { &fFreq, &fRes, &vca1, &vca2 }) k->accent = Lk.cVcf;
         for (auto* k : { &fmAmt, &lagRate }) k->accent = Lk.cMod;
         for (auto& k : eK) k.accent = Lk.cEnv; for (auto& k : lK) k.accent = Lk.cLfo; rK.accent = Lk.cRamp; for (auto& k : tK) k.accent = Lk.cTrack;
-        for (Knob* k : { (Knob*) &outDrv, &spread, &master }) k->accent = Lk.cOut;
+        for (Knob* k : { (Knob*) &outDrv, &spread, &cards, &master }) k->accent = Lk.cOut;
         for (auto* k : { &chRate, &chDepth, &chDelay, &chMix, &flRate, &flDepth, &flManual, &flFb, &flMix, &dlTime, &dlDiv, &dlFb, &dlTone, &dlMix, &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix }) k->accent = Lk.cFx;
         // one knob size for the synth, one for the effects
-        std::vector<Knob*> all { &fFreq, &fRes, &vca1, &vca2, &fmAmt, &lagRate, &rK, &outDrv, &spread, &master };
+        std::vector<Knob*> all { &fFreq, &fRes, &vca1, &vca2, &fmAmt, &lagRate, &rK, &outDrv, &spread, &cards, &master };
         for (int o = 0; o < 2; ++o) for (auto* k : { &vFreq[o], &vDet[o], &vPw[o], &vVol[o] }) all.push_back (k);
         for (auto& k : eK) all.push_back (&k); for (auto& k : lK) all.push_back (&k); for (auto& k : tK) all.push_back (&k);
         equalise (all);
@@ -1448,8 +1511,12 @@ private:
         for (Vfd* d : { (Vfd*) &envDisp, (Vfd*) &lfoDisp, (Vfd*) &fltDisp, (Vfd*) &trkDisp, (Vfd*) &rmpDisp }) d->tick();
         const bool fl = (int) proc.P ("fxmodtype") == 1, sy = proc.P ("dlsync") > 0.5f;
         if (fl != shownFl || sy != shownSync) updateVisibility();
-        const String nm = proc.currentName.isEmpty() ? "BASIC PATCH" : proc.currentName;
-        const String cat = proc.current >= 0 && proc.current < (int) proc.library.size() ? proc.library[(size_t) proc.current].category : String();
+        const int et = proc.editTarget.load();
+        String nm = proc.currentName.isEmpty() ? "BASIC PATCH" : proc.currentName;
+        String cat = proc.current >= 0 && proc.current < (int) proc.library.size() ? proc.library[(size_t) proc.current].category : String();
+        if (et >= 0) { nm = "VOICE " + String (et + 1) + ":  " + proc.voicePatchName (et); cat = "EDITING ONE VOICE"; }
+        if (backKey.isVisible() != (et >= 0)) backKey.setVisible (et >= 0);
+        if (zonesPage.isVisible()) zonesPage.refreshPatchKeys();
         if (nameBox.text != nm || nameBox.cat != cat) { nameBox.text = nm; nameBox.cat = cat; nameBox.repaint(); if (browser.isVisible()) browser.showCurrent(); }
         const String oc = outChars()[jlimit (0, outChars().size() - 1, (int) proc.P ("outchar"))];
         if (content.outChar != oc) { content.outChar = oc; content.repaint (content.outCharArea); }
@@ -1464,8 +1531,8 @@ private:
     M12Processor& proc;
     BoxLnF lnf;
     Attach at, sel;
-    Word pageKey[4], settingsKey, zoomOut, zoomIn, zoomPct, prev, next, browseKey;
-    Knob vFreq[2], vDet[2], vPw[2], vVol[2], fFreq, fRes, vca1, vca2, fmAmt, lagRate, eK[6], lK[3], rK, tK[5], spread, master;
+    Word pageKey[4], settingsKey, zoomOut, zoomIn, zoomPct, prev, next, browseKey, backKey;
+    Knob vFreq[2], vDet[2], vPw[2], vVol[2], fFreq, fRes, vca1, vca2, fmAmt, lagRate, eK[6], lK[3], rK, tK[5], spread, master, cards;
     OutKnob outDrv;
     Word vWave[2][3], vMod[2][4], noise, sync, fMod[4], lagLeg, lagExp, lagEq, eF[6], rF[3], selKey[4][5];
     Box fMode, fmDst, lagIn, eLfs, lWave, lRtm, lSmp, lLag, rLfs, tIn, fxType;

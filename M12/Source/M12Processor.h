@@ -72,7 +72,7 @@ struct OutStage
 class M12Processor : public AudioProcessor
 {
 public:
-    struct Entry { String category, name; m12::Patch patch; String extras; std::map<String, float> values; File file; int number = -1; };   // values: a saved M12 preset (every parameter)
+    struct Entry { String category, name; m12::Patch patch; String extras; std::map<String, float> values; File file; int number = -1; String voiceXml; };   // values: a saved M12 preset (every parameter)
 
     M12Processor() : AudioProcessor (BusesProperties().withOutput ("Output", AudioChannelSet::stereo(), true)),
                      apvts (*this, nullptr, "M12", makeLayout())
@@ -84,7 +84,7 @@ public:
         }
         for (int z = 0; z < m12::kZones; ++z) { const char* k[6] = { "on", "ch", "lo", "hi", "assign", "trans" }; for (int i = 0; i < 6; ++i) zp[z][i] = apvts.getRawParameterValue (zid (z, k[i])); }
         for (int v = 0; v < m12::kVoices; ++v) {
-            const char* k[4] = { "zone", "pan", "trans", "det" }; for (int i = 0; i < 4; ++i) vpp[v][i] = apvts.getRawParameterValue (vid (v, k[i]));
+            const char* k[5] = { "zone", "pan", "trans", "det", "vol" }; for (int i = 0; i < 5; ++i) vpp[v][i] = apvts.getRawParameterValue (vid (v, k[i]));
             voices[v].init ((uint32_t) (v * 7919 + 31), v);
             voices[v].spreadPos = ((v % 2) ? 1.0 : -1.0) * (0.3 + 0.7 * (v / 2) / 5.0);
         }
@@ -118,6 +118,7 @@ public:
     void processBlock (AudioBuffer<float>& buf, MidiBuffer& midi) override
     {
         ScopedNoDenormals nd;
+        const SpinLock::ScopedLockType vlk (voicePatchLock);
         const int n = buf.getNumSamples();
         buf.clear();
         if ((int) P ("quality") != qualityShown) setupOversampling();
@@ -227,6 +228,7 @@ public:
             auto x = XmlDocument::parse (f); if (x == nullptr || ! x->hasTagName ("M12PRESET")) continue;
             Entry e; e.category = "USER"; e.name = x->getStringAttribute ("name", f.getFileNameWithoutExtension()); e.file = f;
             for (auto* c : x->getChildWithTagNameIterator ("P")) e.values[c->getStringAttribute ("id")] = (float) c->getDoubleAttribute ("v");
+            { XmlElement vx ("VOICEPATCHES"); for (auto* c : x->getChildWithTagNameIterator ("VOICEPATCH")) vx.addChildElement (new XmlElement (*c)); e.voiceXml = vx.toString (XmlElement::TextFormat().singleLine().withoutHeader()); }
             library.push_back (std::move (e));
         }
     }
@@ -236,12 +238,14 @@ public:
     // SAVE: every parameter of the sound (voice, matrix, master, output, effects, arp, zones, voices) into a USER preset
     bool savePreset (const String& nameIn)
     {
+        setEditTarget (-1);
         const String name = nameIn.trim().toUpperCase().substring (0, 24); if (name.isEmpty()) return false;
         XmlElement x ("M12PRESET"); x.setAttribute ("name", name); x.setAttribute ("version", 1);
         for (auto* p : getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
             const String id = rp->getParameterID(); if (isSetupParam (id)) continue;
             auto* c = x.createNewChildElement ("P"); c->setAttribute ("id", id); c->setAttribute ("v", (double) rp->convertFrom0to1 (rp->getValue()));
         }
+        writeVoicePatches (x);
         const auto f = presetDir().getChildFile (File::createLegalFileName (name) + ".m12p");
         if (! x.writeTo (f)) return false;
         buildLibrary();
@@ -274,13 +278,15 @@ public:
     void loadEntry (int i)
     {
         if (i < 0 || i >= (int) library.size()) return;
+        editTarget.store (-2); clearVoicePatches();
         const auto& e = library[(size_t) i];
         if (! e.values.empty()) {                               // a saved M12 preset: all of it
             for (auto* p : getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
                 const String id = rp->getParameterID(); if (isSetupParam (id)) continue;
                 auto it = e.values.find (id); setParam (id, it != e.values.end() ? it->second : defaultOf (id));
             }
-            current = i; currentName = e.name; return;
+            if (auto vx = XmlDocument::parse (e.voiceXml)) readVoicePatches (*vx); else clearVoicePatches();
+            editTarget.store (-1); current = i; currentName = e.name; return;
         }
         std::set<String> patchIds; for (auto& f : fields()) patchIds.insert (f.id);
         for (int s = 1; s <= m12::kSlots; ++s) for (auto* t : { "src", "amt", "q", "dst" }) patchIds.insert ("m" + String (s) + t);
@@ -292,7 +298,7 @@ public:
             setParam (id, ex.count (id) ? ex[id] : defaultOf (id));
         }
         setPatch (e.patch);
-        current = i; currentName = e.name;
+        editTarget.store (-1); current = i; currentName = e.name;
     }
     void setPatch (const m12::Patch& pIn)
     {
@@ -310,15 +316,69 @@ public:
         }
     }
 
+    //------------------------------------------------------------------ multi patches: a voice may play its own patch
+    const m12::Patch& patchOf (int v) const { return voiceOwn[v] ? voicePatch[v] : patch; }
+    m12::Patch panelPatch() const { const int et = editTarget.load(); return et >= 0 ? patchOf (et) : patch; }
+    void setVoicePatch (int v, const m12::Patch& p, const String& nm) { const SpinLock::ScopedLockType l (voicePatchLock); voicePatch[v] = p; voiceOwn[v] = true; voiceName[v] = nm; }
+    void clearVoicePatch (int v) { if (editTarget.load() == v) setEditTarget (-1); const SpinLock::ScopedLockType l (voicePatchLock); voiceOwn[v] = false; voiceName[v] = {}; }
+    // put a voice's own patch on the panel to edit it (-1: back to the main patch)
+    void setEditTarget (int t)
+    {
+        const int cur = editTarget.load(); if (t == cur) return;
+        if (t >= 0 && (t >= m12::kVoices || ! voiceOwn[t])) return;
+        if (cur < 0) mainBackup = patch;
+        m12::Patch next = t < 0 ? mainBackup : voicePatch[t];
+        editTarget.store (-2);                      // nothing written while the knobs move over
+        setPatch (next);
+        { const SpinLock::ScopedLockType l (voicePatchLock); editTarget.store (t); if (t < 0) patch = next; }
+    }
+    std::atomic<int> editTarget { -1 }; m12::Patch mainBackup;
+    void clearVoicePatches() { for (int v = 0; v < m12::kVoices; ++v) clearVoicePatch (v); }
+    bool hasOwnPatch (int v) const { return voiceOwn[v]; }
+    String voicePatchName (int v) const { return voiceOwn[v] ? voiceName[v] : String(); }
+    // the patch of a library entry, also for a saved M12 preset (its parameters)
+    m12::Patch patchOfEntry (int i) const
+    {
+        const auto& e = library[(size_t) i]; if (e.values.empty()) return e.patch;
+        m12::Patch p = patch;
+        for (auto& f : fields()) { auto it = e.values.find (f.id); if (it == e.values.end()) continue; int& r = f.ref (p); const int v = (int) std::round (it->second); if (f.mask) { if (v) r |= f.mask; else r &= ~f.mask; } else r = v; }
+        for (int s = 0; s < m12::kSlots; ++s) {
+            const String M = "m" + String (s + 1); auto gv = [&] (const String& k, float d) { auto it = e.values.find (M + k); return it != e.values.end() ? it->second : d; };
+            auto& m = p.mod[s]; const int src = (int) gv ("src", 27), dst = (int) gv ("dst", 47);
+            m.src = src >= 27 ? 31 : src; m.dst = dst >= 47 ? 63 : dst; m.amt = (int) std::round (gv ("amt", 0)); m.q = gv ("q", 0) > 0.5f;
+        }
+        const String nm = e.name.substring (0, 8); for (int k = 0; k < 8; ++k) p.name[k] = k < nm.length() ? (char) nm[k] : ' ';
+        return p;
+    }
+    void writeVoicePatches (XmlElement& x) const
+    {
+        for (int v = 0; v < m12::kVoices; ++v) if (voiceOwn[v]) {
+            const auto b = m12::encodePatch (voicePatch[v]);
+            auto* c = x.createNewChildElement ("VOICEPATCH"); c->setAttribute ("voice", v); c->setAttribute ("name", voiceName[v]);
+            c->setAttribute ("data", String::toHexString (b.data(), (int) b.size(), 0));
+        }
+    }
+    void readVoicePatches (const XmlElement& x)
+    {
+        clearVoicePatches();
+        for (auto* c : x.getChildWithTagNameIterator ("VOICEPATCH")) {
+            const int v = c->getIntAttribute ("voice", -1); if (v < 0 || v >= m12::kVoices) continue;
+            MemoryBlock mb; mb.loadFromHexString (c->getStringAttribute ("data"));
+            m12::Patch p; if (m12::decodePatch ((const uint8_t*) mb.getData(), mb.getSize(), p)) setVoicePatch (v, p, c->getStringAttribute ("name"));
+        }
+    }
+
     void getStateInformation (MemoryBlock& d) override
     {
         auto st = apvts.copyState(); st.setProperty ("preset", currentName, nullptr); st.setProperty ("presetIndex", current, nullptr);
+        { XmlElement vx ("VOICEPATCHES"); writeVoicePatches (vx); st.setProperty ("voicePatches", vx.toString (XmlElement::TextFormat().singleLine().withoutHeader()), nullptr); }
         if (auto x = st.createXml()) copyXmlToBinary (*x, d);
     }
     void setStateInformation (const void* d, int s) override
     {
         if (auto x = getXmlFromBinary (d, s)) if (x->hasTagName (apvts.state.getType())) {
             auto st = ValueTree::fromXml (*x); currentName = st.getProperty ("preset", "").toString(); current = st.getProperty ("presetIndex", -1);
+            if (auto vx = XmlDocument::parse (st.getProperty ("voicePatches", "").toString())) readVoicePatches (*vx); else clearVoicePatches();
             apvts.replaceState (st);
         }
     }
@@ -358,6 +418,9 @@ private:
 
     void readParams()
     {
+        // the panel edits the main patch, or one voice's own patch (EDIT on the zones page)
+        const int et = editTarget.load();
+        m12::Patch& patch = et == -2 ? scratchPatch : (et >= 0 && et < m12::kVoices && voiceOwn[et]) ? voicePatch[et] : this->patch;
         for (size_t i = 0; i < fields().size(); ++i) {
             const auto& f = fields()[i]; int& r = f.ref (patch);
             const int v = (int) std::round (fieldPtr[i]->load());
@@ -373,6 +436,7 @@ private:
         glob.ctlPeriod = fast ? 0.001 : 0.010; glob.rcTau = fast ? 0.0006 : 0.0025;
         glob.vcaType = (int) P ("outchar") == 1 ? 1 : 0;
         glob.spread = P ("spread") * 0.01;
+        glob.card = P ("vcard") * 0.01;
         ccLev2 = (int) P ("cclev2"); ccPed1 = (int) P ("ccped1"); ccPed2 = (int) P ("ccped2");
         masterTranspose = (int) P ("transp");
         for (int z = 0; z < m12::kZones; ++z) {
@@ -385,7 +449,7 @@ private:
         }
         for (int v = 0; v < m12::kVoices; ++v) {
             voiceZone[v] = (int) vpp[v][0]->load();
-            voices[v].pan = vpp[v][1]->load() / 100.0; voices[v].transpose = vpp[v][2]->load(); voices[v].detune = vpp[v][3]->load();
+            voices[v].pan = vpp[v][1]->load() / 100.0; voices[v].transpose = vpp[v][2]->load(); voices[v].detune = vpp[v][3]->load(); voices[v].level = Decibels::decibelsToGain ((double) vpp[v][4]->load(), -100.0);
         }
     }
 
@@ -393,9 +457,10 @@ private:
     {
         const int from = renderPos * osf, to = s * osf;
         if (to <= from) return;
-        for (auto& vc : voices) {
+        for (int v = 0; v < m12::kVoices; ++v) {
+            auto& vc = voices[v];
             if (! vc.active() || vc.zone < 0) continue;
-            vc.render (patch, zones[vc.zone].ctl, glob, L2 + from, R2 + from, to - from);
+            vc.render (patchOf (v), zones[vc.zone].ctl, glob, L2 + from, R2 + from, to - from);
         }
         renderPos = s;
     }
@@ -422,7 +487,7 @@ private:
     {
         auto& vc = voices[v];
         vc.zone = z; vc.age = ++ageCounter; vc.polyAT = 0; lastVoice = v;
-        vc.start (note, pn, vel, legato, patch);
+        vc.start (note, pn, vel, legato, patchOf (v));
     }
     void noteOn (int ch, int note, float vel)
     {
@@ -554,9 +619,10 @@ private:
     std::vector<std::atomic<float>*> fieldPtr;
     std::atomic<float>* mp[m12::kSlots][4] {};
     std::atomic<float>* zp[m12::kZones][6] {};
-    std::atomic<float>* vpp[m12::kVoices][4] {};
+    std::atomic<float>* vpp[m12::kVoices][5] {};
     m12::Voice voices[m12::kVoices];
     m12::Patch patch;
+    m12::Patch scratchPatch, voicePatch[m12::kVoices]; bool voiceOwn[m12::kVoices] {}; String voiceName[m12::kVoices]; SpinLock voicePatchLock;
     m12::Global glob;
     Zone zones[m12::kZones];
     m12::Ctl lastCtl;

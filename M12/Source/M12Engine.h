@@ -139,6 +139,23 @@ inline bool decodePatch (const uint8_t* d, size_t n, Patch& p)
     return true;
 }
 // every single patch in a .syx file (a single dump, a bank, or an all-data dump)
+// the other way: a single patch dump, so a voice's own patch can be stored with a preset
+inline std::vector<uint8_t> encodePatch (const Patch& p, int prog = 0)
+{
+    std::vector<uint8_t> o { 0xF0, 0x10, 0x02, 0x01, 0x00, (uint8_t) (prog & 0x7F) };
+    auto wr = [&] (int v) { v &= 0xFF; o.push_back ((uint8_t) (v & 0x7F)); o.push_back ((uint8_t) (v >> 7)); };
+    for (auto& v : p.vco) { wr (v.freq); wr (v.detune); wr (v.pw); wr (v.vol); wr (v.mod); wr (v.wave); }
+    wr (p.vcfFreq); wr (p.vcfRes); wr (p.vcfMode); wr (p.vca1); wr (p.vca2); wr (p.vcfMod);
+    wr (p.fmAmp); wr (p.fmDest); wr (p.lagIn); wr (p.lagRate); wr (p.lagMode);
+    for (auto& l : p.lfo) { wr (l.speed); wr (l.retrigMode); wr (l.lag); wr (l.wave); wr (l.retrig); wr (l.sample); wr (l.amp); }
+    for (auto& e : p.env) { wr (e.flags); wr (e.lfotrig); wr (e.delay); wr (e.attack); wr (e.decay); wr (e.sustain); wr (e.release); wr (e.amp); }
+    for (auto& t : p.trk) { wr (t.input); for (auto q : t.pts) wr (q); }
+    for (auto& r : p.ramp) { wr (r.rate); wr (r.flags); wr (r.lfotrig); }
+    for (auto& m : p.mod) { wr (m.src); wr ((std::abs (m.amt) & 0x3F) | (m.amt < 0 ? 0x40 : 0) | (m.q ? 0x80 : 0)); wr (m.dst); }
+    for (int i = 0; i < 8; ++i) wr (p.name[i] ? p.name[i] : ' ');
+    o.push_back (0xF7);
+    return o;
+}
 inline std::vector<Patch> decodeFile (const uint8_t* d, size_t n)
 {
     std::vector<Patch> out;
@@ -151,6 +168,9 @@ inline std::vector<Patch> decodeFile (const uint8_t* d, size_t n)
 
 // ------------------------------------------------------------------ value tables (0..63 front-panel values)
 inline double envTime (double v) { v = std::clamp (v, 0.0, 63.0); return v <= 0.0 ? 0.0005 : 0.002 * std::exp (v * 0.13); }   // 2 ms ... 7 s
+#ifndef M12_PARA
+ #define M12_PARA 4.0
+#endif
 #ifndef M12_FLT_IN
  #define M12_FLT_IN 0.7
 #endif
@@ -211,6 +231,7 @@ struct Global
     double rcTau = 0.0025;         // RC smoothing after the sample-and-hold
     int vcaType = 0;               // 0 = after ECO 601 (lower distortion), 1 = early
     double spread = 0;
+    double card = 0.5;             // VOICE CARDS: how different the 12 voice cards are (0 = identical)
 };
 
 // ------------------------------------------------------------------ one voice
@@ -235,9 +256,11 @@ struct Voice
     // audio state
     m12dsp::Osc o1, o2; Cem3372 flt; Rng rng; double capS = 0, vcaState = 0, inCap = 0, pre1 = 0, pre2 = 0, preA = 0.5;
     double drift[2] {}, driftT[2] {}, driftM[2] {}, offs[3] {}, driftClock = 0; int driftCount = 0;
+    double cardOff[4] {}, para = 0, paraA = 0.5;   // this voice card's own tolerances; the filter's extra pole
     int inner = 0; double dt1 = 0, dt2 = 0, dInc1 = 0, dInc2 = 0, G = .1, GInc = 0, ig = .9, igInc = 0, id = 1, idInc = 0, k = 0;
     double pw1 = .5, pw2 = .5, v1 = 1, v2 = 1, a = 0, aInc = 0, fmd = 0;
     float gL = 0, gR = 0;
+    double level = 1.0;      // the voice's own volume (multi patches)
     const float* mix = networkMix (3);
     bool silent = true; int silentCount = 0; double capIn = 0.0004, capOut = 0.0003;
 
@@ -246,6 +269,7 @@ struct Voice
         index = i; rng.s = seed * 2654435761u + 7u;
         o1.phase = 0.5 + 0.5 * rng.next(); o2.phase = 0.5 + 0.5 * rng.next();
         for (auto& o : offs) o = rng.next();
+        for (auto& c : cardOff) c = rng.next();
     }
     bool active() const { return ! silent; }
 
@@ -333,8 +357,9 @@ struct Voice
             const auto& ep = p.env[e]; auto& s = env[e];
             if ((ep.flags & EF_LFOTRIG) && lfoTrig (ep.lfotrig) && (! (ep.flags & EF_GATED) || keyDown)) trigEnv (e, ep);
             const bool gate = s.gate || (ep.flags & EF_FREERUN);
-            const double tD = envTime (ep.delay + D[20 + 5 * e]), tA = envTime (ep.attack + D[21 + 5 * e]),
-                         tDc = envTime (ep.decay + D[22 + 5 * e]), tR = envTime (ep.release + D[23 + 5 * e]);
+            const double ts = 1.0 + g.card * 0.10 * cardOff[3];   // voice card: envelope timing capacitor tolerance
+            const double tD = envTime (ep.delay + D[20 + 5 * e]) * ts, tA = envTime (ep.attack + D[21 + 5 * e]) * ts,
+                         tDc = envTime (ep.decay + D[22 + 5 * e]) * ts, tR = envTime (ep.release + D[23 + 5 * e]) * ts;
             const double sus = ep.sustain / 63.0;
             switch (s.st) {
                 case 1: s.t += dt; if (s.t >= tD || ep.delay == 0) { s.st = 2; } if (! gate && ! (ep.flags & EF_FREERUN)) s.st = 5; break;
@@ -411,7 +436,8 @@ struct Voice
             (o == 0 ? tP1 : tP2) = semi; (o == 0 ? tPw1 : tPw2) = std::clamp (1.0 - pw / 63.0, 0.02, 0.98); (o == 0 ? tV1 : tV2) = vol;
         }
         tF = 12.0 + std::clamp (p.vcfFreq + D[6] + track (p.vcfMod, M12_VCF_KREF, M12_VCF_TRACK), -24.0, 140.0);  // VCF FREQ: one semitone per step, 0 = C0 (16 Hz) before tracking
-        tR = std::clamp (p.vcfRes + D[7], 0.0, 63.0) / 63.0;
+        tF += g.card * 0.7 * cardOff[0];                     // voice card: cutoff trim (about +-0.35 semitone at 50 %)
+        tR = std::clamp (p.vcfRes + D[7], 0.0, 63.0) / 63.0 * (1.0 + g.card * 0.10 * cardOff[1]);
         tA1 = std::clamp (p.vca1 + D[8], 0.0, 63.0) / 63.0;
         tA2 = std::clamp (p.vca2 + D[9], 0.0, 63.0) / 63.0;
         tFm = std::clamp (p.fmAmp + D[45], 0.0, 63.0) / 63.0;
@@ -464,6 +490,9 @@ struct Voice
                 // CEM3372: the cutoff moves down a little as resonance rises (the manual's re-tune after calibration)
                 const double fc = std::clamp (440.0 * std::exp2 ((cF - 69.0) / 12.0) * (1.0 - 0.05 * cR), 8.0, g.fs * 0.45);
                 const double gT = std::tan (kPi * fc / g.fs);
+                // the CEM3372's cells are not ideal integrators: a little extra loss well above the cutoff, so the
+                // slope keeps falling smoothly instead of leaving a thin, glassy top (follows the cutoff)
+                paraA = 1.0 - std::exp (-2.0 * kPi * std::min (fc * M12_PARA, 0.45 * g.fs) / g.fs);
                 const double kk = 4.25 * cR, GT = gT / (1 + gT), igT = 1 / (1 + gT), G2 = GT * GT, idT = 1 / (1 + kk * G2 * G2);
                 const double aT = cA1 * cA2;
                 if (first) { dt1 = d1; dt2 = d2; G = GT; ig = igT; id = idT; this->a = aT; first = false; }
@@ -513,13 +542,15 @@ struct Voice
                 const double gg = std::min (G / (1 - G) * std::exp2 (fmd * 4.0 * tri2), 8.0);
                 igm = 1 / (1 + gg); Gm = gg * igm; const double G2 = Gm * Gm; idm = 1 / (1 + k * G2 * G2);
             }
-            const double y = (1.0 / M12_FLT_IN) * flt.process ((float) (x * M12_FLT_IN), (float) Gm, (float) igm, (float) k, (float) idm, mix);
+            double y = (1.0 / M12_FLT_IN) * flt.process ((float) (x * M12_FLT_IN), (float) Gm, (float) igm, (float) k, (float) idm, mix);
+            para += (y - para) * paraA; y = para;
             // VCA 1 (in the CEM3372) and VCA 2: OTA soft at high level; ECO 601 lowered the final VCA's distortion
             double v = y * this->a;
             v = ftanh (v * vcaDrive + M12_VCA_ASYM * v * v) / vcaDrive;
             capS += (v - capS) * capOut;                  // output coupling
             v -= capS;
-            L[i] += (float) v * gL; R[i] += (float) v * gR;
+            const double lv = v * level * (1.0 + g.card * 0.08 * cardOff[2]);      // voice card: output level trim
+            L[i] += (float) lv * gL; R[i] += (float) lv * gR;
         }
     }
 };

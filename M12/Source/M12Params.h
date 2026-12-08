@@ -166,6 +166,7 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
     chc ("outchar", "Output Character", outChars(), 0);
     flt ("master", "Master Volume", NormalisableRange<float> (-24.f, 6.f), 0.f, [] (float v) { return String (v, 1) + " dB"; });
     flt ("spread", "Spread", NormalisableRange<float> (0.f, 100.f), 0.f, pct);
+    flt ("vcard", "Voice Cards", NormalisableRange<float> (0.f, 100.f), 50.f, pct);
     // ---- effects (as on the OBM-8)
     bln ("fxmodon", "Chorus On", false); chc ("fxmodtype", "Chorus Type", { "CHORUS", "FLANGER" }, 0);
     flt ("chrate", "Chorus Rate", skew (0.05f, 8.f, 0.8f), 0.6f, hz); flt ("chdepth", "Chorus Depth", NormalisableRange<float> (0.f, 100.f), 50.f, pct);
@@ -204,6 +205,7 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
         flt (vid (v, "pan"), V + "Pan", NormalisableRange<float> (-100.f, 100.f), 0.f,
              [] (float x) { return std::abs (x) < 0.5f ? String ("C") : (x < 0 ? "L" : "R") + String ((int) std::round (std::abs (x))); });
         itg (vid (v, "trans"), V + "Transpose", -24, 24, 0); itg (vid (v, "det"), V + "Detune", -50, 50, 0);
+        flt (vid (v, "vol"), V + "Volume", NormalisableRange<float> (-30.f, 6.f), 0.f, [] (float x) { return (x > 0 ? "+" : "") + String (x, 1) + " dB"; });
     }
     return l;
 }
