@@ -12,7 +12,7 @@
 #include <string>
 
 #ifndef M12_VCA_ASYM
- #define M12_VCA_ASYM 0.03
+ #define M12_VCA_ASYM 0.0
 #endif
 namespace m12 {
 
@@ -151,6 +151,9 @@ inline std::vector<Patch> decodeFile (const uint8_t* d, size_t n)
 
 // ------------------------------------------------------------------ value tables (0..63 front-panel values)
 inline double envTime (double v) { v = std::clamp (v, 0.0, 63.0); return v <= 0.0 ? 0.0005 : 0.002 * std::exp (v * 0.13); }   // 2 ms ... 7 s
+#ifndef M12_FLT_IN
+ #define M12_FLT_IN 0.7
+#endif
 #ifndef M12_PRE_LP
  #define M12_PRE_LP 32000.0
 #endif
@@ -161,7 +164,7 @@ inline double envTime (double v) { v = std::clamp (v, 0.0, 63.0); return v <= 0.
  #define M12_NOISE 2e-5
 #endif
 #ifndef M12_VCF_KREF
- #define M12_VCF_KREF 30.0
+ #define M12_VCF_KREF 36.0
 #endif
 #ifndef M12_VCF_TRACK
  #define M12_VCF_TRACK 1.0
@@ -486,7 +489,7 @@ struct Voice
                     double xq = (v1 * q1 + v2 * q2) * 0.55;
                     pre1 += (xq - pre1) * preA; pre2 += (pre1 - pre2) * preA; xq = pre2;
                     inCap += (xq - inCap) * capIn; xq -= inCap;
-                    flt.process ((float) xq, (float) G, (float) ig, (float) k, (float) id, mix);
+                    flt.process ((float) (xq * M12_FLT_IN), (float) G, (float) ig, (float) k, (float) id, mix);
                 }
             }
             dt1 += dInc1; dt2 += dInc2; G += GInc; ig += igInc; id += idInc; this->a += aInc;
@@ -510,7 +513,7 @@ struct Voice
                 const double gg = std::min (G / (1 - G) * std::exp2 (fmd * 4.0 * tri2), 8.0);
                 igm = 1 / (1 + gg); Gm = gg * igm; const double G2 = Gm * Gm; idm = 1 / (1 + k * G2 * G2);
             }
-            const double y = flt.process ((float) x, (float) Gm, (float) igm, (float) k, (float) idm, mix);
+            const double y = (1.0 / M12_FLT_IN) * flt.process ((float) (x * M12_FLT_IN), (float) Gm, (float) igm, (float) k, (float) idm, mix);
             // VCA 1 (in the CEM3372) and VCA 2: OTA soft at high level; ECO 601 lowered the final VCA's distortion
             double v = y * this->a;
             v = ftanh (v * vcaDrive + M12_VCA_ASYM * v * v) / vcaDrive;
