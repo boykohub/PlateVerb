@@ -1,5 +1,6 @@
 // M12: Oberheim Matrix-12 / Xpander voice. VCO, VCF / VCA, FM / LAG, ENV, LFO, RAMP, TRACK and OUTPUT on the panel,
 // the 20-page matrix, zones, master settings and the arpeggiator on pages over it, and a preset browser that stays open.
+#include <complex>
 #include "M12Processor.h"
 #include "FlexFonts.h"
 
@@ -7,15 +8,23 @@
 // the look: every colour and the text size, editable in SETTINGS, saved for every OBM-8
 struct Look
 {
-    Colour panel { 0xff1e2124 }, section { 0xff2a2e33 }, knob { 0xff3a3d42 }, pointer { 0xffece6d6 }, numbers { 0xffd8d2c4 },
-           text { 0xffece6d6 }, dim { 0xff9aa1a6 }, lit { 0xffffb43c }, accent { 0xff6fa0d8 };
+    Colour panel { 0xff17191c }, section { 0xff262a2f }, knob { 0xff3a3d42 }, pointer { 0xffece6d6 }, numbers { 0xffd8d2c4 },
+           text { 0xffece6d6 }, dim { 0xff9aa1a6 }, lit { 0xffffb43c }, accent { 0xff6fa0d8 },
+           // one colour per kind of panel, so you always see what you are working on
+           cVco { 0xffe39a52 }, cVcf { 0xff5ea8f0 }, cMod { 0xffb48cf0 }, cEnv { 0xff6fd892 }, cLfo { 0xff4fd2d2 },
+           cRamp { 0xffe8cc5a }, cTrack { 0xffef86b4 }, cOut { 0xffc8ccd2 }, cFx { 0xff97a6c4 },
+           vfd { 0xff72ffb4 }, vfdBg { 0xff07110c };
     float textScale = 1.0f;
     struct Item { const char* name; Colour Look::* c; };
     static const std::vector<Item>& items()
     {
         static const std::vector<Item> v { { "Panel", &Look::panel }, { "Sections", &Look::section }, { "Knobs", &Look::knob }, { "Knob pointers", &Look::pointer },
                                            { "Numbers around knobs", &Look::numbers }, { "Text", &Look::text }, { "Small text", &Look::dim },
-                                           { "Lit buttons", &Look::lit }, { "Voice lights", &Look::accent } };
+                                           { "Lit buttons", &Look::lit }, { "Voice lights", &Look::accent },
+                                           { "VCO panels", &Look::cVco }, { "VCF / VCA panels", &Look::cVcf }, { "FM / lag panels", &Look::cMod },
+                                           { "Envelope panels", &Look::cEnv }, { "LFO panels", &Look::cLfo }, { "Ramp panels", &Look::cRamp },
+                                           { "Tracking panels", &Look::cTrack }, { "Output panels", &Look::cOut }, { "Effect panels", &Look::cFx },
+                                           { "Display glow", &Look::vfd }, { "Display glass", &Look::vfdBg } };
         return v;
     }
     static File file() { auto d = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("M12"); d.createDirectory(); return d.getChildFile ("Look.xml"); }
@@ -56,6 +65,8 @@ public:
         setPopupDisplayEnabled (true, false, nullptr);
     }
     String name; std::vector<Mark> marks; float forceD = 0; const float* led = nullptr;   // led: voice playing
+    Colour accent { Colours::transparentBlack };
+    bool isBipolar() const { return getMinimum() < 0 && getMaximum() > 0; }
     static float labelH() { return 11.5f * Look::get().textScale + 5.0f; }
     // single-knob geometry from Flexiverb's channel strip: numbers close around the knob, growing with it
     struct Geom { Point<float> c; float d, np, rad; };
@@ -93,15 +104,27 @@ public:
             g.setColour (L.numbers);
             g.drawText (m.text, Rectangle<float> (60, q.np * L.textScale + 2).withCentre (q.c.getPointOnCircumference (q.rad, a)), Justification::centred, false);
         }
-        // the knob: flat, gripped skirt, body, pointer
+        // value arc in the panel's colour, just outside the knob
+        if (! accent.isTransparent()) {
+            const float ar = q.d * 0.5f + 2.6f, mid = isBipolar() ? 0.5f : 0.0f;
+            Path track; track.addCentredArc (q.c.x, q.c.y, ar, ar, 0, -kSweep, kSweep, true);
+            g.setColour (Colours::black.withAlpha (0.35f)); g.strokePath (track, PathStrokeType (2.4f, PathStrokeType::curved, PathStrokeType::rounded));
+            Path val; val.addCentredArc (q.c.x, q.c.y, ar, ar, 0, ang (jmin (mid, pos)), ang (jmax (mid, pos)), true);
+            g.setColour (accent.withAlpha (0.25f)); g.strokePath (val, PathStrokeType (5.0f, PathStrokeType::curved, PathStrokeType::rounded));
+            g.setColour (accent); g.strokePath (val, PathStrokeType (2.2f, PathStrokeType::curved, PathStrokeType::rounded));
+        }
+        // the knob: soft shadow, gripped skirt, shaded cap, pointer
         auto k = Rectangle<float> (q.d, q.d).withCentre (q.c);
-        g.setColour (Colours::black.withAlpha (0.25f)); g.fillEllipse (k.translated (0.6f, 1.0f));
-        g.setColour (L.knob.brighter (0.12f)); g.fillEllipse (k);
-        g.setColour (Colours::black.withAlpha (0.12f));
-        for (int i = 0; i < 36; ++i) { const float a = i * MathConstants<float>::twoPi / 36.0f; g.drawLine (Line<float> (q.c.getPointOnCircumference (q.d * 0.43f, a), q.c.getPointOnCircumference (q.d * 0.5f, a)), 0.6f); }
+        for (int i = 3; i >= 1; --i) { g.setColour (Colours::black.withAlpha (0.10f)); g.fillEllipse (k.expanded (i * 0.8f).translated (0.0f, 1.0f + i * 0.9f)); }
+        g.setGradientFill (ColourGradient (L.knob.brighter (0.30f), k.getX(), k.getY(), L.knob.darker (0.35f), k.getRight(), k.getBottom(), false));
+        g.fillEllipse (k);
+        g.setColour (Colours::black.withAlpha (0.16f));
+        for (int i = 0; i < 36; ++i) { const float a = i * MathConstants<float>::twoPi / 36.0f; g.drawLine (Line<float> (q.c.getPointOnCircumference (q.d * 0.43f, a), q.c.getPointOnCircumference (q.d * 0.5f, a)), 0.7f); }
         k = k.reduced (q.d * 0.1f);
-        g.setColour (L.knob); g.fillEllipse (k);
-        g.setColour (Colours::black.withAlpha (0.35f)); g.drawEllipse (k, 0.8f);
+        g.setGradientFill (ColourGradient (L.knob.brighter (0.22f), k.getCentreX(), k.getY(), L.knob.darker (0.12f), k.getCentreX(), k.getBottom(), false));
+        g.fillEllipse (k);
+        g.setColour (Colours::white.withAlpha (0.07f)); g.drawEllipse (k.reduced (0.8f).translated (0, 0.4f), 0.8f);
+        g.setColour (Colours::black.withAlpha (0.45f)); g.drawEllipse (k, 0.8f);
         g.setColour (L.pointer);
         const float r = k.getWidth() * 0.5f, a = ang (pos);
         g.drawLine (Line<float> (q.c.getPointOnCircumference (r * 0.25f, a), q.c.getPointOnCircumference (r * 0.95f, a)), 2.2f);
@@ -121,12 +144,23 @@ class Word : public TextButton
 {
 public:
     Word (const String& t = {}) { setButtonText (t); }
+    bool flat = false;      // header keys and number selectors stay plain words
     void paintButton (Graphics& g, bool over, bool down) override
     {
         const auto& L = Look::get();
         const bool on = getToggleState() || down;
         const auto r = getLocalBounds().toFloat();
-        g.setFont (uiFont (12.0f, 2));
+        if (! flat) {       // a small key: shadow, bevelled cap, lit from behind when on
+            auto b = r.reduced (1.0f, 1.5f);
+            g.setColour (Colours::black.withAlpha (0.35f)); g.fillRoundedRectangle (b.translated (0, 1.2f), 4);
+            const Colour top = on ? L.section.brighter (0.25f).interpolatedWith (L.lit, 0.10f) : L.section.brighter (over ? 0.28f : 0.18f);
+            g.setGradientFill (ColourGradient (top, b.getX(), b.getY(), top.darker (0.45f), b.getX(), b.getBottom(), false));
+            g.fillRoundedRectangle (b, 4);
+            if (on) { g.setColour (L.lit.withAlpha (0.10f)); g.fillRoundedRectangle (b.reduced (2), 3); }
+            g.setColour (Colours::white.withAlpha (0.09f)); g.drawLine (b.getX() + 4, b.getY() + 0.7f, b.getRight() - 4, b.getY() + 0.7f, 1.0f);
+            g.setColour (Colours::black.withAlpha (0.55f)); g.drawRoundedRectangle (b, 4, 0.8f);
+        }
+        g.setFont (uiFont (flat ? 12.0f : 11.0f, 2));
         if (on) {
             g.setColour (L.lit.withAlpha (0.07f));
             for (float dx = -2; dx <= 2; dx += 1) for (float dy = -2; dy <= 2; dy += 1) if (std::abs (dx) + std::abs (dy) >= 2.5f) g.drawText (getButtonText(), r.translated (dx, dy), Justification::centred, false);
@@ -227,10 +261,11 @@ public:
     }
     void resized() override
     {
-        box = getLocalBounds().withSizeKeepingCentre (420, 470);
+        const int perCol = (sw.size() + 1) / 2;
+        box = getLocalBounds().withSizeKeepingCentre (720, 56 + perCol * 32 + 110);
         close.setBounds (box.getRight() - 40, box.getY() + 12, 28, 28);
-        int y = box.getY() + 56;
-        for (auto* s : sw) { s->setBounds (box.getX() + 24, y, 36, 24); y += 32; }
+        for (int i = 0; i < sw.size(); ++i) sw[i]->setBounds (box.getX() + 24 + (i / perCol) * 340, box.getY() + 56 + (i % perCol) * 32, 36, 24);
+        const int y = box.getY() + 56 + perCol * 32;
         size.setBounds (box.getX() + 24, y + 22, box.getWidth() - 48, 22);
         reset.setBounds (box.getX() + 24, box.getBottom() - 40, 90, 24);
     }
@@ -733,12 +768,296 @@ public:
 };
 
 //==============================================================================
+//==============================================================================
+// Displays: green glass screens like the Matrix-12's own, one on each module, drawn live and smoothly.
+class Vfd : public Component
+{
+public:
+    explicit Vfd (M12Processor& p) : proc (p) {}
+    float P (const String& id) const { return proc.P (id); }
+    void setP (const String& id, float v)
+    {
+        if (auto* q = proc.apvts.getParameter (id)) q->setValueNotifyingHost (q->convertTo0to1 (q->getNormalisableRange().snapToLegalValue (v)));
+    }
+    void gesture (const String& id, bool start) { if (auto* q = proc.apvts.getParameter (id)) { if (start) q->beginChangeGesture(); else q->endChangeGesture(); } }
+    Rectangle<float> screen() const { return getLocalBounds().toFloat().reduced (3.0f); }
+    void paintGlass (Graphics& g)
+    {
+        const auto& L = Look::get(); auto r = screen();
+        g.setColour (Colours::black.withAlpha (0.45f)); g.fillRoundedRectangle (r.expanded (2.0f).translated (0, 1.0f), 6);
+        g.setGradientFill (ColourGradient (L.vfdBg.brighter (0.25f), r.getCentreX(), r.getY(), L.vfdBg, r.getCentreX(), r.getBottom(), false));
+        g.fillRoundedRectangle (r, 5);
+        g.setColour (L.vfd.withAlpha (0.06f));
+        for (int i = 1; i < 8; ++i) { const float x = r.getX() + r.getWidth() * i / 8.0f; g.drawVerticalLine ((int) x, r.getY() + 3, r.getBottom() - 3); }
+        for (int i = 1; i < 4; ++i) { const float y = r.getY() + r.getHeight() * i / 4.0f; g.drawHorizontalLine ((int) y, r.getX() + 3, r.getRight() - 3); }
+    }
+    void paintFrame (Graphics& g)
+    {
+        auto r = screen();
+        g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.07f), r.getX(), r.getY(), Colours::transparentWhite, r.getX(), r.getY() + r.getHeight() * 0.45f, false));
+        g.fillRoundedRectangle (r.reduced (1.0f), 5);       // the glass reflection
+        g.setColour (Colours::black.withAlpha (0.8f)); g.drawRoundedRectangle (r, 5, 1.2f);
+        g.setColour (Colours::white.withAlpha (0.06f)); g.drawRoundedRectangle (r.expanded (1.2f), 6, 0.8f);
+    }
+    static void glowLine (Graphics& g, const Path& p, Colour c, float w = 1.8f)
+    {
+        g.setColour (c.withAlpha (0.10f)); g.strokePath (p, PathStrokeType (w * 4.5f, PathStrokeType::curved, PathStrokeType::rounded));
+        g.setColour (c.withAlpha (0.22f)); g.strokePath (p, PathStrokeType (w * 2.4f, PathStrokeType::curved, PathStrokeType::rounded));
+        g.setColour (c); g.strokePath (p, PathStrokeType (w, PathStrokeType::curved, PathStrokeType::rounded));
+    }
+    static void glowText (Graphics& g, const String& t, Rectangle<float> r, Justification j, float h)
+    {
+        const auto& L = Look::get(); g.setFont (uiFont (h, 2));
+        g.setColour (L.vfd.withAlpha (0.25f)); g.drawText (t, r.translated (0, 0.5f), j, false);
+        g.setColour (L.vfd.withAlpha (0.85f)); g.drawText (t, r, j, false);
+    }
+    float smooth (float& cur, float tgt, float k = 0.35f) { cur += (tgt - cur) * k; return cur; }
+    virtual void tick() { repaint(); }
+protected:
+    M12Processor& proc;
+};
+
+// ENVELOPE: the shape of the selected envelope, the newest note moving along it. Drag the points:
+// delay, attack (and amp, up and down), decay with sustain, release.
+class EnvDisplay : public Vfd
+{
+public:
+    EnvDisplay (M12Processor& p, const int& selected) : Vfd (p), sel (selected) {}
+    String id (const char* k) const { return "e" + String (sel + 1) + k; }
+    struct Pts { float x0, xd, xa, xdc, xs, xr, yb, yp, ys; float seg; };
+    Pts points() const
+    {
+        auto r = screen().reduced (10.0f, 12.0f).withTrimmedTop (6.0f);
+        Pts q; const float hold = r.getWidth() * 0.16f; q.seg = (r.getWidth() - hold - 4 * 3.0f) / 4.0f;
+        const bool dadr = P (id ("dadr")) > 0.5f;
+        q.x0 = r.getX(); q.xd = q.x0 + 3.0f + q.seg * dv[0] / 63.0f; q.xa = q.xd + 3.0f + q.seg * dv[1] / 63.0f;
+        q.xdc = q.xa + 3.0f + q.seg * dv[2] / 63.0f; q.xs = q.xdc + (dadr ? 0.0f : hold); q.xr = q.xs + 3.0f + q.seg * dv[4] / 63.0f;
+        q.yb = r.getBottom(); q.yp = r.getBottom() - r.getHeight() * dv[5] / 63.0f;
+        q.ys = r.getBottom() - r.getHeight() * (dadr ? 0.0f : dv[3] / 63.0f) * dv[5] / 63.0f;
+        return q;
+    }
+    void tick() override
+    {
+        const char* k[6] = { "del", "att", "dec", "sus", "rel", "amp" };
+        bool ch = false;
+        for (int i = 0; i < 6; ++i) { const float o = dv[i]; smooth (dv[i], P (id (k[i]))); ch |= std::abs (o - dv[i]) > 0.01f; }
+        const float lv = proc.envView[sel].load(); const int st = proc.envStage[sel].load();
+        if (ch || std::abs (lv - lastLv) > 0.001f || st != lastSt) { lastLv = lv; lastSt = st; repaint(); }
+    }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get(); paintGlass (g);
+        const auto q = points();
+        Path p; p.startNewSubPath (q.x0, q.yb); p.lineTo (q.xd, q.yb);
+        p.quadraticTo ((q.xd + q.xa) * 0.5f, q.yp + (q.yb - q.yp) * 0.12f, q.xa, q.yp);            // attack, slightly curved like the hardware's
+        p.quadraticTo (q.xa + (q.xdc - q.xa) * 0.25f, q.ys, q.xdc, q.ys);                         // exponential decay
+        p.lineTo (q.xs, q.ys);
+        p.quadraticTo (q.xs + (q.xr - q.xs) * 0.25f, q.yb, q.xr, q.yb);                            // exponential release
+        Path fill (p); fill.lineTo (q.xr, q.yb); fill.closeSubPath();
+        g.setGradientFill (ColourGradient (L.vfd.withAlpha (0.22f), 0, q.yp, L.vfd.withAlpha (0.02f), 0, q.yb, false)); g.fillPath (fill);
+        glowLine (g, p, L.vfd);
+        // where the newest note is
+        const int st = lastSt; const float lv = jlimit (0.0f, 1.0f, lastLv);
+        if (st >= 1 && st <= 5) {
+            const float peak = jmax (0.001f, dv[5] / 63.0f), sus = (P (id ("dadr")) > 0.5f ? 0.0f : dv[3] / 63.0f) * peak;
+            float x = q.xd, y = q.yb - (q.yb - q.yp) * lv / peak;
+            if (st == 1) { x = q.x0 + (q.xd - q.x0) * 0.5f; y = q.yb; }
+            else if (st == 2) x = q.xd + (q.xa - q.xd) * jlimit (0.0f, 1.0f, lv / peak);
+            else if (st == 3) x = q.xa + (q.xdc - q.xa) * jlimit (0.0f, 1.0f, (peak - lv) / jmax (0.001f, peak - sus));
+            else if (st == 4) x = (q.xdc + q.xs) * 0.5f;
+            else x = q.xs + (q.xr - q.xs) * jlimit (0.0f, 1.0f, 1.0f - lv / jmax (0.001f, sus > 0 ? sus : peak));
+            y = q.yb - (q.yb - q.yp) * lv / peak;
+            g.setColour (L.vfd.withAlpha (0.18f)); g.fillEllipse (Rectangle<float> (16, 16).withCentre ({ x, y }));
+            g.setColour (Colours::white.withAlpha (0.9f)); g.fillEllipse (Rectangle<float> (5, 5).withCentre ({ x, y }));
+        }
+        // the points you can drag
+        const Point<float> hp[4] = { { q.xd, q.yb }, { q.xa, q.yp }, { q.xdc, q.ys }, { q.xr, q.yb } };
+        for (int i = 0; i < 4; ++i) {
+            const bool hot = i == hover || i == drag;
+            g.setColour (L.vfdBg); g.fillEllipse (Rectangle<float> (hot ? 11.0f : 8.0f, hot ? 11.0f : 8.0f).withCentre (hp[i]));
+            g.setColour (L.vfd.withAlpha (hot ? 1.0f : 0.8f)); g.drawEllipse (Rectangle<float> (hot ? 11.0f : 8.0f, hot ? 11.0f : 8.0f).withCentre (hp[i]), 1.5f);
+        }
+        glowText (g, "ENV " + String (sel + 1), screen().reduced (8, 5), Justification::topLeft, 10.5f);
+        const String tag = P (id ("dadr")) > 0.5f ? "DADR" : (P (id ("free")) > 0.5f ? "FREE RUN" : (P (id ("gat")) > 0.5f ? "GATED" : ""));
+        glowText (g, tag, screen().reduced (8, 5), Justification::topRight, 9.5f);
+        paintFrame (g);
+    }
+    int hit (Point<float> pt) const
+    {
+        const auto q = points(); const Point<float> hp[4] = { { q.xd, q.yb }, { q.xa, q.yp }, { q.xdc, q.ys }, { q.xr, q.yb } };
+        int best = -1; float bd = 12.0f; for (int i = 0; i < 4; ++i) { const float d = hp[i].getDistanceFrom (pt); if (d < bd) { bd = d; best = i; } }
+        return best;
+    }
+    void mouseMove (const MouseEvent& e) override { const int h = hit (e.position); if (h != hover) { hover = h; repaint(); } }
+    void mouseExit (const MouseEvent&) override { hover = -1; repaint(); }
+    void mouseDown (const MouseEvent& e) override { drag = hit (e.position); for (auto* k : ids (drag)) gesture (id (k), true); }
+    void mouseUp (const MouseEvent&) override { for (auto* k : ids (drag)) gesture (id (k), false); drag = -1; repaint(); }
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (drag < 0) return;
+        const auto q = points(); auto r = screen().reduced (10.0f, 12.0f).withTrimmedTop (6.0f);
+        const float x = e.position.x, yN = jlimit (0.0f, 1.0f, (r.getBottom() - e.position.y) / r.getHeight());
+        auto toV = [&] (float from) { return jlimit (0.0f, 63.0f, std::round ((x - from - 3.0f) / q.seg * 63.0f)); };
+        if (drag == 0) setP (id ("del"), toV (q.x0));
+        if (drag == 1) { setP (id ("att"), toV (q.xd)); setP (id ("amp"), std::round (yN * 63.0f)); }
+        if (drag == 2) { setP (id ("dec"), toV (q.xa)); setP (id ("sus"), std::round (jlimit (0.0f, 1.0f, yN / jmax (0.02f, dv[5] / 63.0f)) * 63.0f)); }
+        if (drag == 3) setP (id ("rel"), toV (q.xs));
+    }
+private:
+    static std::vector<const char*> ids (int h)
+    {
+        switch (h) { case 0: return { "del" }; case 1: return { "att", "amp" }; case 2: return { "dec", "sus" }; case 3: return { "rel" }; default: return {}; }
+    }
+    const int& sel; float dv[6] { 0, 0, 20, 40, 20, 63 }, lastLv = 0; int lastSt = 0, hover = -1, drag = -1;
+};
+
+// LFO: the selected wave running at its real speed, as tall as its amp
+class LfoDisplay : public Vfd
+{
+public:
+    LfoDisplay (M12Processor& p, const int& selected) : Vfd (p), sel (selected) {}
+    void tick() override
+    {
+        const String L = "l" + String (sel + 1);
+        const double hz = m12::lfoHz (P (L + "spd"));
+        phase += hz / 30.0; if (phase > 1000.0) phase -= 1000.0;
+        smooth (amp, P (L + "amp")); repaint();
+    }
+    static float wave (int w, double ph, uint32_t seed)
+    {
+        const double f = ph - std::floor (ph); const auto cyc = (uint32_t) (int64_t) std::floor (ph);
+        auto rnd = [] (uint32_t x) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; return (float) (x % 2000) / 1000.0f - 1.0f; };
+        switch (w) {
+            case 0: return (float) (f < 0.5 ? 4 * f - 1 : 3 - 4 * f);
+            case 1: return (float) (2 * f - 1);
+            case 2: return (float) (1 - 2 * f);
+            case 3: return f < 0.5 ? 1.0f : -1.0f;
+            case 4: case 6: return rnd (cyc * 2654435761u + seed);
+            default: return rnd ((uint32_t) (ph * 97.0) * 2246822519u + seed) * 0.9f;
+        }
+    }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get(); paintGlass (g);
+        auto r = screen().reduced (8.0f, 14.0f).withTrimmedTop (4.0f);
+        const String id = "l" + String (sel + 1); const int w = (int) P (id + "wav");
+        const float a = jmax (0.06f, amp / 63.0f) * r.getHeight() * 0.5f, cy = r.getCentreY();
+        g.setColour (L.vfd.withAlpha (0.18f)); g.drawHorizontalLine ((int) cy, r.getX(), r.getRight());
+        Path p; const int n = (int) r.getWidth();
+        for (int i = 0; i <= n; ++i) {
+            const double ph = phase + 2.0 * i / n;
+            const float y = cy - a * wave (w, ph, 77);
+            if (i == 0) p.startNewSubPath (r.getX(), y); else if (w >= 3 && std::abs (y - p.getCurrentPosition().y) > 1) { p.lineTo (r.getX() + i, p.getCurrentPosition().y); p.lineTo (r.getX() + i, y); } else p.lineTo (r.getX() + i, y);
+        }
+        glowLine (g, p, amp < 0.5f ? L.vfd.withAlpha (0.45f) : L.vfd);
+        glowText (g, "LFO " + String (sel + 1) + "  " + String (m12::lfoWaveName (w)), screen().reduced (8, 5), Justification::topLeft, 10.5f);
+        glowText (g, String (m12::lfoHz (P (id + "spd")), 2) + " Hz", screen().reduced (8, 5), Justification::topRight, 10.5f);
+        paintFrame (g);
+    }
+private:
+    const int& sel; double phase = 0; float amp = 0;
+};
+
+// VCF: the response of the 15-mode network at the cutoff and resonance you set (middle C, keyboard tracking as set)
+class FilterDisplay : public Vfd
+{
+public:
+    explicit FilterDisplay (M12Processor& p) : Vfd (p) {}
+    void tick() override
+    {
+        const float note = 12.0f + P ("ffrq") + (P ("fkb") > 0.5f ? 60.0f - 36.0f : 0.0f);
+        const float o1 = fc, o2 = res; smooth (fc, note); smooth (res, P ("fres"));
+        if (std::abs (o1 - fc) > 0.01f || std::abs (o2 - res) > 0.01f || (int) P ("fmode") != mode) { mode = (int) P ("fmode"); repaint(); }
+    }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get(); paintGlass (g);
+        auto r = screen().reduced (8.0f, 12.0f).withTrimmedTop (6.0f);
+        const float* c = m12::networkMix (mode);
+        const double hzc = 440.0 * std::pow (2.0, (fc - 69.0) / 12.0), k = 4.25 * res / 63.0;
+        auto xOf = [&] (double hz) { return r.getX() + r.getWidth() * (float) (std::log (hz / 20.0) / std::log (1000.0)); };
+        auto yOf = [&] (double db) { return r.getY() + r.getHeight() * (float) ((18.0 - db) / 60.0); };
+        g.setColour (L.vfd.withAlpha (0.12f));
+        for (double f : { 100.0, 1000.0, 10000.0 }) g.drawVerticalLine ((int) xOf (f), r.getY(), r.getBottom());
+        g.drawHorizontalLine ((int) yOf (0), r.getX(), r.getRight());
+        Path p; const int n = (int) r.getWidth();
+        for (int i = 0; i <= n; ++i) {
+            const double hz = 20.0 * std::pow (1000.0, (double) i / n);
+            const std::complex<double> s (0.0, hz / hzc), gc = 1.0 / (1.0 + s);
+            const std::complex<double> g4 = gc * gc * gc * gc, u = 1.0 / (1.0 + k * g4);
+            std::complex<double> y = (double) c[0] * u, gp = u; for (int st = 1; st <= 4; ++st) { gp *= gc; y += (double) c[st] * gp; }
+            const double db = jlimit (-42.0, 24.0, 20.0 * std::log10 (std::abs (y) + 1e-9));
+            const float px = r.getX() + i, py = jlimit (r.getY(), r.getBottom(), yOf (db));
+            if (i == 0) p.startNewSubPath (px, py); else p.lineTo (px, py);
+        }
+        Path fill (p); fill.lineTo (r.getRight(), r.getBottom()); fill.lineTo (r.getX(), r.getBottom()); fill.closeSubPath();
+        g.setGradientFill (ColourGradient (L.vfd.withAlpha (0.20f), 0, r.getY(), L.vfd.withAlpha (0.02f), 0, r.getBottom(), false)); g.fillPath (fill);
+        glowLine (g, p, L.vfd);
+        glowText (g, m12::modeName (mode), screen().reduced (8, 5), Justification::topLeft, 10.5f);
+        const String hz = hzc >= 1000 ? String (hzc / 1000.0, 1) + " kHz" : String ((int) hzc) + " Hz";
+        glowText (g, hz, screen().reduced (8, 5), Justification::topRight, 10.5f);
+        paintFrame (g);
+    }
+private:
+    float fc = 60, res = 0; int mode = -1;
+};
+
+// TRACK: the five points of the selected tracking generator; drag them up and down
+class TrackDisplay : public Vfd
+{
+public:
+    TrackDisplay (M12Processor& p, const int& selected) : Vfd (p), sel (selected) {}
+    String id (int i) const { return "t" + String (sel + 1) + "p" + String (i + 1); }
+    void tick() override { bool ch = false; for (int i = 0; i < 5; ++i) { const float o = v[i]; smooth (v[i], P (id (i))); ch |= std::abs (o - v[i]) > 0.01f; } if (ch) repaint(); }
+    Point<float> pt (int i) const { auto r = area(); return { r.getX() + r.getWidth() * i / 4.0f, r.getBottom() - r.getHeight() * v[i] / 63.0f }; }
+    Rectangle<float> area() const { return screen().reduced (14.0f, 12.0f).withTrimmedTop (8.0f); }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get(); paintGlass (g);
+        Path p; for (int i = 0; i < 5; ++i) { if (i == 0) p.startNewSubPath (pt (i)); else p.lineTo (pt (i)); }
+        glowLine (g, p, L.vfd);
+        for (int i = 0; i < 5; ++i) { const bool hot = i == drag; g.setColour (L.vfdBg); g.fillEllipse (Rectangle<float> (9, 9).withCentre (pt (i))); g.setColour (L.vfd.withAlpha (hot ? 1.0f : 0.8f)); g.drawEllipse (Rectangle<float> (9, 9).withCentre (pt (i)), 1.5f); }
+        glowText (g, "TRACK " + String (sel + 1), screen().reduced (8, 5), Justification::topLeft, 10.5f);
+        paintFrame (g);
+    }
+    void mouseDown (const MouseEvent& e) override
+    {
+        drag = -1; float bd = 1e9f; for (int i = 0; i < 5; ++i) { const float d = std::abs (pt (i).x - e.position.x); if (d < bd) { bd = d; drag = i; } }
+        gesture (id (drag), true); mouseDrag (e);
+    }
+    void mouseDrag (const MouseEvent& e) override { if (drag >= 0) { auto r = area(); setP (id (drag), std::round (jlimit (0.0f, 1.0f, (r.getBottom() - e.position.y) / r.getHeight()) * 63.0f)); } }
+    void mouseUp (const MouseEvent&) override { if (drag >= 0) gesture (id (drag), false); drag = -1; repaint(); }
+private:
+    const int& sel; float v[5] {}; int drag = -1;
+};
+
+// RAMP: how long the selected ramp takes to rise
+class RampDisplay : public Vfd
+{
+public:
+    RampDisplay (M12Processor& p, const int& selected) : Vfd (p), sel (selected) {}
+    void tick() override { const float o = rt; smooth (rt, P ("r" + String (sel + 1) + "rt")); if (std::abs (o - rt) > 0.01f) repaint(); }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get(); paintGlass (g);
+        auto r = screen().reduced (10.0f, 12.0f).withTrimmedTop (8.0f);
+        const float x1 = r.getX() + 4 + (r.getWidth() - 8) * rt / 63.0f;
+        Path p; p.startNewSubPath (r.getX(), r.getBottom()); p.lineTo (x1, r.getY()); p.lineTo (r.getRight(), r.getY());
+        glowLine (g, p, L.vfd);
+        glowText (g, "RAMP " + String (sel + 1), screen().reduced (8, 5), Justification::topLeft, 10.5f);
+        paintFrame (g);
+    }
+private:
+    const int& sel; float rt = 0;
+};
+
 class M12Editor : public AudioProcessorEditor, private Timer
 {
 public:
-    static constexpr int kW = 1400, kH = 776;
+    static constexpr int kW = 1700, kH = 930;
     explicit M12Editor (M12Processor& p) : AudioProcessorEditor (p), proc (p), at (p.apvts), sel (p.apvts),
-                                           zonesPage (p), matrixPage (p), masterPage (p), arpPage (p), browser (p)
+                                           zonesPage (p), matrixPage (p), masterPage (p), arpPage (p), browser (p),
+                                           envDisp (p, selected[0]), lfoDisp (p, selected[1]), fltDisp (p), trkDisp (p, selected[3]), rmpDisp (p, selected[2])
     {
         setLookAndFeel (&lnf);
         addAndMakeVisible (content);
@@ -849,6 +1168,9 @@ public:
         knob (rvDamp, "DAMP", pctProp (rangeOf ("rvdamp"), { 1000, 3000, 6000, 12000, 20000 }, [] (float v) { return String ((int) (v / 1000)) + "k"; }), "rvdamp");
         knob (rvMix, "MIX", pctMarks(), "rvmix");
 
+        for (Component* d : { (Component*) &envDisp, (Component*) &lfoDisp, (Component*) &fltDisp, (Component*) &trkDisp, (Component*) &rmpDisp }) content.addAndMakeVisible (d);
+        for (auto* w : { &pageKey[0], &pageKey[1], &pageKey[2], &pageKey[3], &settingsKey, &zoomOut, &zoomIn, &zoomPct, &prev, &next, &browseKey }) w->flat = true;
+        for (auto& row : selKey) for (auto& w : row) w.flat = true;
         addChildComponent (settings);
         settings.onClose = [this] { showSettings (false); };
         settings.onChange = [this] { lnf.refresh(); repaintAll(); };
@@ -876,20 +1198,34 @@ public:
 private:
     struct Content : public Component
     {
-        std::vector<std::pair<String, Rectangle<int>>> sections, labels;
+        struct Sec { String first; Rectangle<int> second; Colour Look::* acc = nullptr; };
+        std::vector<Sec> sections; std::vector<std::pair<String, Rectangle<int>>> labels;
         String outChar;
         Rectangle<int> outCharArea;
         void paint (Graphics& g) override
         {
             const auto& L = Look::get();
-            g.fillAll (L.panel);
+            g.setGradientFill (ColourGradient (L.panel.brighter (0.06f), 0, 0, L.panel.darker (0.25f), 0, (float) getHeight(), false)); g.fillAll();
             g.setColour (L.text); g.setFont (uiFont (30.0f, 2)); g.drawText ("M12", 20, 10, 90, 36, Justification::left);
             g.setColour (L.dim); g.setFont (uiFont (10.5f, 1));
             g.drawText ("OBERHEIM MATRIX-12 / XPANDER VOICE", 92, 22, 260, 14, Justification::left);
             for (auto& s : sections) {
-                g.setColour (L.section); g.fillRoundedRectangle (s.second.toFloat(), 6);
-                g.setColour (L.text); g.setFont (uiFont (12.0f, 2));
-                g.drawText (s.first, s.second.getX() + 10, s.second.getY() + 6, s.second.getWidth() - 20, 14, Justification::left);
+                const auto r = s.second.toFloat(); const Colour ac = s.acc != nullptr ? L.*(s.acc) : L.dim;
+                // soft drop shadow under the panel
+                for (int i = 6; i >= 1; --i) { g.setColour (Colours::black.withAlpha (0.055f)); g.fillRoundedRectangle (r.expanded ((float) i * 0.9f).translated (0, 2.0f + i * 0.7f), 8.0f + i); }
+                // the panel, tinted with its colour, lit from above
+                const Colour base = L.section.interpolatedWith (ac, 0.05f);
+                g.setGradientFill (ColourGradient (base.brighter (0.10f), r.getX(), r.getY(), base.darker (0.18f), r.getX(), r.getBottom(), false));
+                g.fillRoundedRectangle (r, 7);
+                // the header strip in the panel's colour
+                auto hd = r.withHeight (22.0f);
+                g.setGradientFill (ColourGradient (ac.withAlpha (0.30f), hd.getX(), hd.getY(), ac.withAlpha (0.08f), hd.getRight(), hd.getY(), false));
+                Path hp; hp.addRoundedRectangle (hd.getX(), hd.getY(), hd.getWidth(), hd.getHeight(), 7.0f, 7.0f, true, true, false, false); g.fillPath (hp);
+                g.setColour (ac.withAlpha (0.85f)); g.fillRect (hd.getX() + 7, hd.getBottom() - 1.2f, hd.getWidth() - 14, 1.2f);
+                g.setColour (Colours::white.withAlpha (0.08f)); g.drawRoundedRectangle (r.reduced (0.5f), 7, 1.0f);
+                g.setColour (Colours::black.withAlpha (0.6f)); g.drawRoundedRectangle (r.expanded (0.5f), 7.5f, 1.0f);
+                g.setColour (ac.brighter (0.25f)); g.setFont (uiFont (12.5f, 2));
+                g.drawText (s.first, s.second.getX() + 12, s.second.getY() + 4, s.second.getWidth() - 24, 15, Justification::left);
             }
             g.setColour (L.dim); g.setFont (uiFont (10.5f, 2));
             for (auto& l : labels) g.drawFittedText (l.first, l.second, Justification::centred, 2);
@@ -903,11 +1239,15 @@ private:
         std::function<void()> onClick; String text, cat;
         void paint (Graphics& g) override
         {
-            const auto& L = Look::get(); auto r = getLocalBounds().toFloat().reduced (0.5f);
-            g.setColour (L.panel.darker (0.35f)); g.fillRoundedRectangle (r, 4);
-            g.setColour (L.dim.withAlpha (isMouseOver() ? 0.7f : 0.35f)); g.drawRoundedRectangle (r, 4, 1.0f);
-            g.setColour (L.dim); g.setFont (uiFont (9.5f, 2)); g.drawText (cat, r.reduced (10, 0), Justification::centredRight, false);
-            g.setColour (L.lit); g.setFont (uiFont (14.0f, 2)); g.drawText (text, r.reduced (10, 0), Justification::centredLeft, false);
+            const auto& L = Look::get(); auto r = getLocalBounds().toFloat().reduced (1.0f);
+            g.setColour (Colours::black.withAlpha (0.45f)); g.fillRoundedRectangle (r.expanded (1.5f).translated (0, 1.0f), 5);
+            g.setGradientFill (ColourGradient (L.vfdBg.brighter (0.25f), r.getCentreX(), r.getY(), L.vfdBg, r.getCentreX(), r.getBottom(), false)); g.fillRoundedRectangle (r, 4);
+            g.setFont (uiFont (9.5f, 2)); g.setColour (L.vfd.withAlpha (0.55f)); g.drawText (cat, r.reduced (10, 0), Justification::centredRight, false);
+            g.setFont (uiFont (14.5f, 2)); g.setColour (L.vfd.withAlpha (0.25f)); g.drawText (text, r.reduced (10, 0).translated (0, 0.6f), Justification::centredLeft, false);
+            g.setColour (L.vfd); g.drawText (text, r.reduced (10, 0), Justification::centredLeft, false);
+            g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.07f), 0, r.getY(), Colours::transparentWhite, 0, r.getCentreY(), false)); g.fillRoundedRectangle (r, 4);
+            g.setColour (Colours::black.withAlpha (0.8f)); g.drawRoundedRectangle (r, 4, 1.0f);
+            g.setColour (L.vfd.withAlpha (isMouseOver() ? 0.5f : 0.0f)); g.drawRoundedRectangle (r.expanded (1.0f), 5, 1.0f);
         }
         void mouseUp (const MouseEvent&) override { if (onClick) onClick(); }
         void mouseEnter (const MouseEvent&) override { repaint(); } void mouseExit (const MouseEvent&) override { repaint(); }
@@ -944,100 +1284,118 @@ private:
     void layout()
     {
         auto& S = content.sections; S.clear(); auto& Lb = content.labels; Lb.clear();
-        const int pad = 10, R = 107, head = 24, rowH = R + head + 4;
+        const int pad = 12, R = 108, head = 26;
         // header
-        prev.setBounds (300, 16, 24, 24); nameBox.setBounds (328, 16, 300, 24); next.setBounds (632, 16, 24, 24); browseKey.setBounds (662, 16, 74, 24);
-        int x = 770; const int kw[4] = { 70, 62, 70, 44 };
-        for (int i = 0; i < 4; ++i) { pageKey[i].setBounds (x, 16, kw[i], 24); x += kw[i] + 6; }
-        zoomOut.setBounds (kW - 226, 16, 22, 24); zoomPct.setBounds (kW - 202, 16, 46, 24); zoomIn.setBounds (kW - 154, 16, 22, 24);
-        settingsKey.setBounds (kW - 116, 16, 96, 24);
+        prev.setBounds (318, 14, 24, 28); nameBox.setBounds (346, 13, 340, 30); next.setBounds (690, 14, 24, 28); browseKey.setBounds (722, 14, 74, 28);
+        int x = 830; const int kw[4] = { 70, 62, 70, 44 };
+        for (int i = 0; i < 4; ++i) { pageKey[i].setBounds (x, 14, kw[i], 28); x += kw[i] + 8; }
+        zoomOut.setBounds (kW - 226, 14, 22, 28); zoomPct.setBounds (kW - 202, 14, 46, 28); zoomIn.setBounds (kW - 154, 14, 22, 28);
+        settingsKey.setBounds (kW - 116, 14, 96, 28);
         const int half = (kW - 3 * pad) / 2, xL = pad, xR = pad * 2 + half;
-        auto kcell = [&] (Rectangle<int> sec, int i, int cw) { return Rectangle<int> (sec.getX() + 4 + i * cw, sec.getY() + head - 2, cw, R); };
-        // row 1: the VCOs
-        int y = 52;
+        auto kcell = [&] (Rectangle<int> sec, int i, int cw, int x0 = 6) { return Rectangle<int> (sec.getX() + x0 + i * cw, sec.getY() + head, cw, R); };
+        auto words = [&] (std::initializer_list<Word*> ws, int bx, int by) {          // small keys fitted to their text, one height
+            int xx = bx; for (auto* w : ws) { const int ww = (int) uiFont (11.0f, 2).getStringWidthFloat (w->getButtonText()) + 20; w->setBounds (xx, by, ww, 22); xx += ww + 6; }
+        };
+        // row 1: the VCOs (orange)
+        int y = 56; const int h1 = 150;
         for (int o = 0; o < 2; ++o) {
-            Rectangle<int> sec (o == 0 ? xL : xR, y, half, rowH); S.push_back ({ "VCO " + String (o + 1), sec });
+            Rectangle<int> sec (o == 0 ? xL : xR, y, half, h1); S.push_back ({ "VCO " + String (o + 1), sec, &Look::cVco });
             Knob* ks[4] = { &vFreq[o], &vDet[o], &vPw[o], &vVol[o] };
-            for (int i = 0; i < 4; ++i) ks[i]->setBounds (kcell (sec, i, 112));
-            const int bx = sec.getX() + 4 + 4 * 112 + 10, bw = sec.getRight() - bx - 8;
-            const int n = o == 1 ? 5 : 3, ww = bw / n;
-            for (int i = 0; i < 3; ++i) vWave[o][i].setBounds (bx + i * ww, y + 34, ww - 4, 22);
-            if (o == 1) { noise.setBounds (bx + 3 * ww, y + 34, ww - 4, 22); sync.setBounds (bx + 4 * ww, y + 34, ww - 4, 22); }
-            Lb.push_back ({ "WAVE", { bx, y + 20, bw, 12 } }); Lb.push_back ({ "FIXED MODULATION", { bx, y + 70, bw, 12 } });
-            for (int i = 0; i < 4; ++i) vMod[o][i].setBounds (bx + i * (bw / 4), y + 84, bw / 4 - 4, 22);
+            for (int i = 0; i < 4; ++i) ks[i]->setBounds (kcell (sec, i, 130));
+            const int bx = sec.getX() + 6 + 4 * 130 + 22;
+            Lb.push_back ({ "WAVE", { bx, y + 32, 280, 12 } });
+            if (o == 1) words ({ &vWave[1][0], &vWave[1][1], &vWave[1][2], &noise, &sync }, bx, y + 48);
+            else words ({ &vWave[0][0], &vWave[0][1], &vWave[0][2] }, bx, y + 48);
+            Lb.push_back ({ "FIXED MODULATION", { bx, y + 82, 280, 12 } });
+            words ({ &vMod[o][0], &vMod[o][1], &vMod[o][2], &vMod[o][3] }, bx, y + 98);
         }
-        // row 2: VCF / VCA and FM / LAG
-        y += rowH + pad;
+        // row 2: VCF / VCA (blue) with its response, FM / LAG (violet)
+        y += h1 + pad; const int h2 = 150;
         {
-            Rectangle<int> sec (xL, y, half, rowH); S.push_back ({ "VCF  -  VCA", sec });
+            Rectangle<int> sec (xL, y, half, h2); S.push_back ({ "VCF  -  VCA", sec, &Look::cVcf });
             Knob* ks[4] = { &fFreq, &fRes, &vca1, &vca2 };
             for (int i = 0; i < 4; ++i) ks[i]->setBounds (kcell (sec, i, 112));
-            const int bx = sec.getX() + 4 + 4 * 112 + 10, bw = sec.getRight() - bx - 8;
-            Lb.push_back ({ "MODE", { bx, y + 20, bw, 12 } }); fMode.setBounds (bx + 10, y + 34, bw - 20, 24);
-            Lb.push_back ({ "FIXED MODULATION", { bx, y + 70, bw, 12 } });
-            for (int i = 0; i < 4; ++i) fMod[i].setBounds (bx + i * (bw / 4), y + 84, bw / 4 - 4, 22);
-            Rectangle<int> s2 (xR, y, half, rowH); S.push_back ({ "FM  -  LAG", s2 });
-            fmAmt.setBounds (kcell (s2, 0, 112));
-            Lb.push_back ({ "FM TO", { s2.getX() + 120, y + 40, 120, 12 } }); fmDst.setBounds (s2.getX() + 120, y + 56, 120, 24);
-            lagRate.setBounds (kcell (s2, 0, 112).withX (s2.getX() + 258));
-            const int lx = s2.getX() + 378;
-            Lb.push_back ({ "LAG INPUT", { lx, y + 20, 140, 12 } }); lagIn.setBounds (lx, y + 34, 140, 24);
-            lagLeg.setBounds (lx, y + 84, 80, 22); lagExp.setBounds (lx + 84, y + 84, 60, 22); lagEq.setBounds (lx + 150, y + 84, 110, 22);
+            const int bx = sec.getX() + 6 + 4 * 112 + 8;
+            Lb.push_back ({ "MODE", { bx, y + 30, 150, 12 } }); fMode.setBounds (bx, y + 46, 150, 24);
+            Lb.push_back ({ "FIXED MODULATION", { bx, y + 80, 150, 12 } });
+            fMod[0].setBounds (bx, y + 96, 72, 20); fMod[1].setBounds (bx + 78, y + 96, 72, 20); fMod[2].setBounds (bx, y + 118, 72, 20); fMod[3].setBounds (bx + 78, y + 118, 72, 20);
+            fltDisp.setBounds (bx + 160, y + 28, sec.getRight() - bx - 170, h2 - 36);
+            Rectangle<int> s2 (xR, y, half, h2); S.push_back ({ "FM  -  LAG", s2, &Look::cMod });
+            fmAmt.setBounds (kcell (s2, 0, 140, 20));
+            Lb.push_back ({ "FM TO", { s2.getX() + 175, y + 50, 150, 12 } }); fmDst.setBounds (s2.getX() + 175, y + 66, 150, 24);
+            lagRate.setBounds (kcell (s2, 0, 140).withX (s2.getX() + 380));
+            const int lx = s2.getX() + 545;
+            Lb.push_back ({ "LAG INPUT", { lx, y + 30, 160, 12 } }); lagIn.setBounds (lx, y + 46, 160, 24);
+            Lb.push_back ({ "LAG MODE", { lx, y + 80, 300, 12 } });
+            words ({ &lagLeg, &lagExp, &lagEq }, lx, y + 96);
         }
-        // row 3: ENV and LFO
-        y += rowH + pad;
+        // row 3: ENV (green) with its shape, LFO (teal) with its wave
+        y += h2 + pad; const int h3 = 180;
         {
-            Rectangle<int> sec (xL, y, half, rowH); S.push_back ({ "ENV", sec });
-            for (int i = 0; i < 5; ++i) selKey[0][i].setBounds (sec.getX() + 50 + i * 28, y + 3, 24, 20);
-            const int cw = 92;
-            for (int i = 0; i < 6; ++i) eK[i].setBounds (kcell (sec, i, cw));
-            const int bx = sec.getX() + 4 + 6 * cw + 8, bw = sec.getRight() - bx - 6;
-            for (int i = 0; i < 6; ++i) eF[i].setBounds (bx + (i % 2) * (bw / 2), y + 8 + (i / 2) * 24, bw / 2 - 2, 20);
-            eLfs.setBounds (bx + 4, y + 84, bw - 8, 24);
-            Rectangle<int> s2 (xR, y, half, rowH); S.push_back ({ "LFO", s2 });
-            for (int i = 0; i < 5; ++i) selKey[1][i].setBounds (s2.getX() + 50 + i * 28, y + 3, 24, 20);
-            for (int i = 0; i < 3; ++i) lK[i].setBounds (kcell (s2, i, 112));
-            const int lx = s2.getX() + 4 + 3 * 112 + 12, lw = (s2.getRight() - lx - 10) / 2;
-            Lb.push_back ({ "WAVE", { lx, y + 20, lw - 8, 12 } }); lWave.setBounds (lx, y + 34, lw - 8, 24);
-            Lb.push_back ({ "RETRIGGER", { lx + lw, y + 20, lw - 8, 12 } }); lRtm.setBounds (lx + lw, y + 34, lw - 8, 24);
-            Lb.push_back ({ "SAMPLE INPUT", { lx, y + 70, lw - 8, 12 } }); lSmp.setBounds (lx, y + 84, lw - 8, 24);
-            Lb.push_back ({ "LAG", { lx + lw, y + 70, lw - 8, 12 } }); lLag.setBounds (lx + lw, y + 84, lw - 8, 24);
+            const int ew = 1010;
+            Rectangle<int> sec (xL, y, ew, h3); S.push_back ({ "ENVELOPES", sec, &Look::cEnv });
+            for (int i = 0; i < 5; ++i) selKey[0][i].setBounds (sec.getX() + 110 + i * 28, y + 1, 24, 22);
+            envDisp.setBounds (sec.getX() + 10, y + 30, 250, h3 - 38);
+            const int cw = 96;
+            for (int i = 0; i < 6; ++i) eK[i].setBounds (kcell (sec, i, cw, 268).withY (y + 38));
+            const int bx = sec.getX() + 268 + 6 * cw + 6, bw = sec.getRight() - bx - 10;
+            for (int i = 0; i < 6; ++i) eF[i].setBounds (bx + (i % 2) * (bw / 2 + 2), y + 32 + (i / 2) * 27, bw / 2 - 2, 22);
+            Lb.push_back ({ "LFO TRIGGER", { bx, y + 118, bw, 12 } }); eLfs.setBounds (bx, y + 134, bw, 24);
+            Rectangle<int> s2 (sec.getRight() + pad, y, kW - pad - sec.getRight() - pad, h3); S.push_back ({ "LFO", s2, &Look::cLfo });
+            for (int i = 0; i < 5; ++i) selKey[1][i].setBounds (s2.getX() + 50 + i * 28, y + 1, 24, 22);
+            lfoDisp.setBounds (s2.getX() + 10, y + 30, 180, h3 - 38);
+            for (int i = 0; i < 3; ++i) lK[i].setBounds (kcell (s2, i, 96, 194).withY (y + 38));
+            const int lx = s2.getX() + 194 + 3 * 96 + 4, lw = (s2.getRight() - lx - 8) / 2;
+            Lb.push_back ({ "WAVE", { lx, y + 32, lw - 6, 12 } }); lWave.setBounds (lx, y + 48, lw - 6, 24);
+            Lb.push_back ({ "RETRIGGER", { lx + lw, y + 32, lw - 6, 12 } }); lRtm.setBounds (lx + lw, y + 48, lw - 6, 24);
+            Lb.push_back ({ "SAMPLE INPUT", { lx, y + 92, lw - 6, 12 } }); lSmp.setBounds (lx, y + 108, lw - 6, 24);
+            Lb.push_back ({ "LAG", { lx + lw, y + 92, lw - 6, 12 } }); lLag.setBounds (lx + lw, y + 108, lw - 6, 24);
         }
-        // row 4: RAMP, TRACK, OUTPUT
-        y += rowH + pad;
+        // row 4: RAMP (yellow), TRACK (pink), OUTPUT (silver)
+        y += h3 + pad; const int h4 = 150;
         {
-            Rectangle<int> rs (xL, y, 330, rowH); S.push_back ({ "RAMP", rs });
-            for (int i = 0; i < 4; ++i) selKey[2][i].setBounds (rs.getX() + 60 + i * 28, y + 3, 24, 20);
-            rK.setBounds (kcell (rs, 0, 112));
-            const int bx = rs.getX() + 124, bw = rs.getRight() - bx - 8;
-            for (int i = 0; i < 3; ++i) rF[i].setBounds (bx, y + 26 + i * 24, bw, 20);
-            rLfs.setBounds (bx + 4, y + 100, bw - 8, 24);
-            Rectangle<int> ts (rs.getRight() + pad, y, 640, rowH); S.push_back ({ "TRACK", ts });
-            for (int i = 0; i < 3; ++i) selKey[3][i].setBounds (ts.getX() + 64 + i * 28, y + 3, 24, 20);
-            Lb.push_back ({ "INPUT", { ts.getX() + 10, y + 40, 120, 12 } }); tIn.setBounds (ts.getX() + 10, y + 56, 120, 24);
-            for (int i = 0; i < 5; ++i) tK[i].setBounds (ts.getX() + 140 + i * 98, y + head - 2, 98, R);
-            Rectangle<int> os (ts.getRight() + pad, y, kW - pad - ts.getRight() - pad, rowH); S.push_back ({ "OUTPUT", os });
-            const int ow = (os.getWidth() - 8) / 3;
-            outDrv.setBounds (os.getX() + 4, y + head - 2, ow, R - 6); spread.setBounds (os.getX() + 4 + ow, y + head - 2, ow, R); master.setBounds (os.getX() + 4 + 2 * ow, y + head - 2, ow, R);
-            content.outCharArea = { os.getX() + 4, y + rowH - 16, ow, 13 };
+            Rectangle<int> rs (xL, y, 420, h4); S.push_back ({ "RAMP", rs, &Look::cRamp });
+            for (int i = 0; i < 4; ++i) selKey[2][i].setBounds (rs.getX() + 62 + i * 28, y + 1, 24, 22);
+            rmpDisp.setBounds (rs.getX() + 10, y + 30, 120, h4 - 38);
+            rK.setBounds (kcell (rs, 0, 120, 136));
+            const int bx = rs.getX() + 262, bw = rs.getRight() - bx - 10;
+            for (int i = 0; i < 3; ++i) rF[i].setBounds (bx, y + 32 + i * 26, bw, 22);
+            rLfs.setBounds (bx, y + 112, bw, 24);
+            Rectangle<int> ts (rs.getRight() + pad, y, 760, h4); S.push_back ({ "TRACKING", ts, &Look::cTrack });
+            for (int i = 0; i < 3; ++i) selKey[3][i].setBounds (ts.getX() + 96 + i * 28, y + 1, 24, 22);
+            Lb.push_back ({ "INPUT", { ts.getX() + 10, y + 30, 130, 12 } }); tIn.setBounds (ts.getX() + 10, y + 46, 130, 24);
+            trkDisp.setBounds (ts.getX() + 10, y + 76, 130, h4 - 84);
+            for (int i = 0; i < 5; ++i) tK[i].setBounds (ts.getX() + 150 + i * 120, y + head, 120, R);
+            Rectangle<int> os (ts.getRight() + pad, y, kW - pad - ts.getRight() - pad, h4); S.push_back ({ "OUTPUT", os, &Look::cOut });
+            const int ow = (os.getWidth() - 12) / 3;
+            outDrv.setBounds (os.getX() + 6, y + head, ow, R - 6); spread.setBounds (os.getX() + 6 + ow, y + head, ow, R); master.setBounds (os.getX() + 6 + 2 * ow, y + head, ow, R);
+            content.outCharArea = { os.getX() + 6, y + h4 - 16, ow, 13 };
         }
-        // row 5: effects
-        y += rowH + pad;
+        // row 5: effects (slate)
+        y += h4 + pad;
         {
             const int fh = kH - y - pad, slot = (kW - 4 * pad) / 14;
             Rectangle<int> fxr[3] = { { pad, y, slot * 5, fh }, { pad + slot * 5 + pad, y, slot * 4, fh }, { pad + slot * 9 + 2 * pad, y, kW - 3 * pad - slot * 9 - pad, fh } };
-            S.push_back ({ "CHORUS  -  FLANGER", fxr[0] }); S.push_back ({ "DELAY", fxr[1] }); S.push_back ({ "REVERB", fxr[2] });
-            fxOn[0].setBounds (fxr[0].getRight() - 158, y + 3, 40, 20); fxType.setBounds (fxr[0].getRight() - 112, y + 3, 104, 20);
-            fxOn[1].setBounds (fxr[1].getRight() - 186, y + 3, 40, 20); dlSync.setBounds (fxr[1].getRight() - 142, y + 3, 50, 20); dlPing.setBounds (fxr[1].getRight() - 88, y + 3, 80, 20);
-            fxOn[2].setBounds (fxr[2].getRight() - 48, y + 3, 40, 20);
+            S.push_back ({ "CHORUS  -  FLANGER", fxr[0], &Look::cFx }); S.push_back ({ "DELAY", fxr[1], &Look::cFx }); S.push_back ({ "REVERB", fxr[2], &Look::cFx });
+            fxOn[0].setBounds (fxr[0].getRight() - 166, y + 1, 44, 22); fxType.setBounds (fxr[0].getRight() - 116, y + 1, 108, 22);
+            words ({ &fxOn[1], &dlSync, &dlPing }, fxr[1].getRight() - 200, y + 1);
+            fxOn[2].setBounds (fxr[2].getRight() - 52, y + 1, 44, 22);
             auto row = [&] (Rectangle<int> r, std::initializer_list<Knob*> ks) {
                 const int n = (int) ks.size(), w = (r.getWidth() - 8) / n; int i = 0;
-                for (auto* k : ks) k->setBounds (r.getX() + 4 + i++ * w, r.getY() + head - 2, w, r.getHeight() - head);
+                for (auto* k : ks) k->setBounds (r.getX() + 4 + i++ * w, r.getY() + head, w, r.getHeight() - head - 4);
             };
             row (fxr[0], { &chRate, &chDepth, &chDelay, &chMix }); row (fxr[0], { &flRate, &flDepth, &flManual, &flFb, &flMix });
             row (fxr[1], { &dlTime, &dlFb, &dlTone, &dlMix }); dlDiv.setBounds (dlTime.getBounds());
             row (fxr[2], { &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix });
         }
+        // value arcs in each panel's colour
+        const auto& Lk = Look::get();
+        for (int o = 0; o < 2; ++o) for (auto* k : { &vFreq[o], &vDet[o], &vPw[o], &vVol[o] }) k->accent = Lk.cVco;
+        for (auto* k : { &fFreq, &fRes, &vca1, &vca2 }) k->accent = Lk.cVcf;
+        for (auto* k : { &fmAmt, &lagRate }) k->accent = Lk.cMod;
+        for (auto& k : eK) k.accent = Lk.cEnv; for (auto& k : lK) k.accent = Lk.cLfo; rK.accent = Lk.cRamp; for (auto& k : tK) k.accent = Lk.cTrack;
+        for (Knob* k : { (Knob*) &outDrv, &spread, &master }) k->accent = Lk.cOut;
+        for (auto* k : { &chRate, &chDepth, &chDelay, &chMix, &flRate, &flDepth, &flManual, &flFb, &flMix, &dlTime, &dlDiv, &dlFb, &dlTone, &dlMix, &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix }) k->accent = Lk.cFx;
         // one knob size for the synth, one for the effects
         std::vector<Knob*> all { &fFreq, &fRes, &vca1, &vca2, &fmAmt, &lagRate, &rK, &outDrv, &spread, &master };
         for (int o = 0; o < 2; ++o) for (auto* k : { &vFreq[o], &vDet[o], &vPw[o], &vVol[o] }) all.push_back (k);
@@ -1087,6 +1445,7 @@ private:
     void setScale (float s) { s = jlimit (0.5f, 2.0f, std::round (s * 10.0f) / 10.0f); setSize ((int) std::round (kW * s), (int) std::round (kH * s)); }
     void timerCallback() override
     {
+        for (Vfd* d : { (Vfd*) &envDisp, (Vfd*) &lfoDisp, (Vfd*) &fltDisp, (Vfd*) &trkDisp, (Vfd*) &rmpDisp }) d->tick();
         const bool fl = (int) proc.P ("fxmodtype") == 1, sy = proc.P ("dlsync") > 0.5f;
         if (fl != shownFl || sy != shownSync) updateVisibility();
         const String nm = proc.currentName.isEmpty() ? "BASIC PATCH" : proc.currentName;
@@ -1120,6 +1479,7 @@ private:
     float scale = 1.0f;
     int openPage = -1, shownCounts = -1, selected[4] {};
     bool shownFl = false, shownSync = false;
+    EnvDisplay envDisp; LfoDisplay lfoDisp; FilterDisplay fltDisp; TrackDisplay trkDisp; RampDisplay rmpDisp;
 };
 
 AudioProcessorEditor* M12Processor::createEditor() { return new M12Editor (*this); }

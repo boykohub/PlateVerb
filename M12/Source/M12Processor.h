@@ -196,6 +196,10 @@ public:
         masterSm.setTargetValue (Decibels::decibelsToGain (P ("master")));
         masterSm.applyGain (buf, n);
         for (int v = 0; v < m12::kVoices; ++v) activity[v].store (voices[v].active() ? (float) std::min (1.0, voices[v].cA1 * voices[v].cA2 * 1.5) : 0.0f);
+        {   // the newest voice's envelopes, for the envelope display: level and stage
+            const auto& vc = voices[(size_t) jlimit (0, m12::kVoices - 1, lastVoice)];
+            for (int e = 0; e < 5; ++e) { envView[e].store (vc.active() ? (float) vc.env[e].v : 0.0f); envStage[e].store (vc.active() ? vc.env[e].st : 0); }
+        }
     }
 
     // ------------------------------------------------------------------ presets
@@ -321,6 +325,7 @@ public:
 
     AudioProcessorValueTreeState apvts;
     std::atomic<float> activity[m12::kVoices] {};
+    std::atomic<float> envView[5] {}; std::atomic<int> envStage[5] {}; int lastVoice = 0;
     int voiceCount (int z) const { int c = 0; for (int v = 0; v < m12::kVoices; ++v) if ((int) vpp[v][0]->load() == z) ++c; return c; }
     float P (const String& id) const { auto* a = apvts.getRawParameterValue (id); return a ? a->load() : 0.0f; }
 
@@ -416,7 +421,7 @@ private:
     void play (int v, int z, int note, int pn, float vel, bool legato)
     {
         auto& vc = voices[v];
-        vc.zone = z; vc.age = ++ageCounter; vc.polyAT = 0;
+        vc.zone = z; vc.age = ++ageCounter; vc.polyAT = 0; lastVoice = v;
         vc.start (note, pn, vel, legato, patch);
     }
     void noteOn (int ch, int note, float vel)
