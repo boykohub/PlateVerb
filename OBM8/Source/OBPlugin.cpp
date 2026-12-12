@@ -1,4 +1,4 @@
-// OBM-8: 12-voice analog synth. Minimoog controls, Oberheim Matrix-12 oscillators, 15-mode filter and circuits,
+// OBM-32: 32-voice analog synth. Minimoog controls, Oberheim Matrix-12 oscillators, 15-mode filter and circuits,
 // six MIDI zones (channel, keys, transpose, Rotate / Reassign / Reset / Unison), modulation matrix, arpeggiator,
 // chorus / flanger, delay and reverb. Pages for the zones, the matrix and the arpeggiator open over the panel.
 #include "OBProcessor.h"
@@ -7,12 +7,14 @@
 
 #include "OBTheme.h"
 
+// every text in the plugin is drawn this much larger than its nominal size (then times TEXT SIZE in the settings)
+static constexpr float kTextBoost = 1.3f;
 static Font uiFont (float h, int weight)        // 0 regular, 1 semibold, 2 bold
 {
     static Typeface::Ptr r = Typeface::createSystemTypefaceFor (flexfonts::InterRegular, (size_t) flexfonts::InterRegularSize);
     static Typeface::Ptr s = Typeface::createSystemTypefaceFor (flexfonts::InterSemiBold, (size_t) flexfonts::InterSemiBoldSize);
     static Typeface::Ptr b = Typeface::createSystemTypefaceFor (flexfonts::InterBold, (size_t) flexfonts::InterBoldSize);
-    return Font (FontOptions (weight == 2 ? b : weight == 1 ? s : r).withHeight (h * Look::get().textScale).withKerningFactor (weight == 2 ? 0.06f : 0.0f));
+    return Font (FontOptions (weight == 2 ? b : weight == 1 ? s : r).withHeight (h * Look::get().textScale * kTextBoost).withKerningFactor (weight == 2 ? 0.06f : 0.0f));
 }
 
 //==============================================================================
@@ -29,7 +31,7 @@ public:
         setPopupDisplayEnabled (true, false, nullptr);
     }
     String name, tag; std::vector<Mark> marks; float forceD = 0; const float* led = nullptr;   // led: voice playing; tag: under the knob
-    static float labelH() { return 11.5f * Look::get().textScale + 5.0f; }
+    static float labelH() { return 11.5f * Look::get().textScale * kTextBoost + 5.0f; }
     // single-knob geometry from Flexiverb's channel strip: numbers close around the knob, growing with it
     struct Geom { Point<float> c; float d, np, rad; };
     Geom geom() const
@@ -64,13 +66,13 @@ public:
             g.setColour (L.numbers.withAlpha (0.55f));
             g.drawLine (Line<float> (q.c.getPointOnCircumference (q.rad - q.np * 0.95f, a), q.c.getPointOnCircumference (q.rad - q.np * 0.55f, a)), 1.0f);
             g.setColour (L.numbers);
-            g.drawText (m.text, Rectangle<float> (60, q.np * L.textScale + 2).withCentre (q.c.getPointOnCircumference (q.rad, a)), Justification::centred, false);
+            g.drawText (m.text, Rectangle<float> (70, q.np * kTextBoost + 2).withCentre (q.c.getPointOnCircumference (q.rad, a)), Justification::centred, false);
         }
         // the knob, in 3D: shadow, knurled skirt, bevel, cap, engraved pointer
         draw3d::knob (g, q.c, q.d, ang (pos));
         if (tag.isNotEmpty()) {
-            g.setFont (uiFont (9.0f, 2)); g.setColour (L.dim);
-            g.drawText (tag, Rectangle<float> (q.d + 30, 12).withCentre ({ q.c.x, q.c.y + q.d * 0.5f + q.np * 0.75f }), Justification::centred, false);
+            g.setFont (uiFont (7.5f, 2)); g.setColour (L.dim);
+            g.drawFittedText (tag, Rectangle<float> (q.d * 0.95f, 12).withCentre ({ q.c.x, q.c.y + q.d * 0.5f + q.np * 0.8f }).toNearestInt(), Justification::centred, 1, 0.85f);
         }
         g.setFont (uiFont (11.5f, 2)); g.setColour (L.text);
         g.drawFittedText (name, getLocalBounds().withTop (getHeight() - (int) labelH()), Justification::centred, 1, 0.8f);
@@ -274,7 +276,7 @@ static void equalise (const std::vector<Knob*>& ks)
 class ZonesPage : public Page
 {
 public:
-    explicit ZonesPage (OBProcessor& p) : Page ("ZONES  -  VOICES", 1220, 570), proc (p), at (p.apvts)
+    explicit ZonesPage (OBProcessor& p) : Page ("ZONES  -  VOICES", 1370, 752), proc (p), at (p.apvts)
     {
         for (int z = 0; z < obm::kZones; ++z) {
             on[z].setButtonText ("ON"); addAndMakeVisible (on[z]); at.toggle (on[z], zid (z, "on"));
@@ -288,7 +290,7 @@ public:
             addAndMakeVisible (vz[v]); at.box (vz[v], vid (v, "zone"));
             vt[v].fmt = [] (int x) { return (x > 0 ? "+" : "") + String (x) + " st"; }; addAndMakeVisible (vt[v]); at.slider (vt[v], vid (v, "trans"));
             vd[v].fmt = [] (int x) { return (x > 0 ? "+" : "") + String (x) + " ct"; }; addAndMakeVisible (vd[v]); at.slider (vd[v], vid (v, "det"));
-            pan[v].name = "VOICE " + String (v + 1); pan[v].marks = { { 0.0f, "L" }, { 0.25f, "" }, { 0.5f, "C" }, { 0.75f, "" }, { 1.0f, "R" } };
+            pan[v].name = String (v + 1); pan[v].marks = { { 0.0f, "L" }, { 0.25f, "" }, { 0.5f, "C" }, { 0.75f, "" }, { 1.0f, "R" } };
             addAndMakeVisible (pan[v]); at.slider (pan[v], vid (v, "pan"));
         }
     }
@@ -296,31 +298,32 @@ public:
     void layoutPage() override
     {
         const int x0 = box.getX() + 16, w = box.getWidth() - 32;
-        Rectangle<int> zr (x0, box.getY() + 52, w, 236); heads.push_back ({ "ZONES  -  MIDI CHANNEL, KEYS, VOICE ASSIGNMENT, TRANSPOSE", zr });
+        Rectangle<int> zr (x0, box.getY() + 52, w, 222); heads.push_back ({ "ZONES  -  MIDI CHANNEL, KEYS, VOICE ASSIGNMENT, TRANSPOSE", zr });
         const int zw = (w - 16) / obm::kZones;
         for (int z = 0; z < obm::kZones; ++z) {
             const int zx = zr.getX() + 8 + z * zw, y = zr.getY() + 28, cw = zw - 16;
-            labels.push_back ({ "ZONE " + String (z + 1), { zx, y, zw, 14 } });
-            on[z].setBounds (zx + zw / 2 - 22, y + 18, 44, 20);
-            ch[z].setBounds (zx + 8, y + 44, cw, 22);
-            lo[z].setBounds (zx + 8, y + 72, (cw - 6) / 2, 22); hi[z].setBounds (zx + 14 + (cw - 6) / 2, y + 72, (cw - 6) / 2, 22);
-            as[z].setBounds (zx + 8, y + 100, cw, 22);
-            labels.push_back ({ "TRANSPOSE", { zx, y + 128, zw, 12 } });
-            tr[z].setBounds (zx + 8, y + 142, cw, 22);
-            countArea[z] = { zx, y + 172, zw, 14 };
+            labels.push_back ({ "ZONE " + String (z + 1), { zx, y, zw, 16 } });
+            on[z].setBounds (zx + zw / 2 - 24, y + 18, 48, 24);
+            ch[z].setBounds (zx + 8, y + 46, cw, 26);
+            lo[z].setBounds (zx + 8, y + 76, (cw - 6) / 2, 26); hi[z].setBounds (zx + 14 + (cw - 6) / 2, y + 76, (cw - 6) / 2, 26);
+            as[z].setBounds (zx + 8, y + 106, cw, 26);
+            labels.push_back ({ "TRANSPOSE", { zx, y + 134, zw, 16 } });
+            tr[z].setBounds (zx + 8, y + 150, cw, 26);
+            countArea[z] = { zx, y + 178, zw, 16 };
         }
-        Rectangle<int> vr (x0, zr.getBottom() + 10, w, 232); heads.push_back ({ "VOICES  -  ZONE, TRANSPOSE, DETUNE, PAN", vr });
-        const int vw = (w - 8) / obm::kVoices;
+        // the 32 voices in two rows of 16
+        Rectangle<int> vr (x0, zr.getBottom() + 10, w, 2 * 186 + 30); heads.push_back ({ "VOICES  -  ZONE, TRANSPOSE, DETUNE, PAN", vr });
+        const int perRow = obm::kVoices / 2, vw = (w - 8) / perRow;
         for (int v = 0; v < obm::kVoices; ++v) {
-            const int vx = vr.getX() + 4 + v * vw;
-            vz[v].setBounds (vx + 4, vr.getY() + 28, vw - 8, 22);
-            vt[v].setBounds (vx + 4, vr.getY() + 56, vw - 8, 22);
-            vd[v].setBounds (vx + 4, vr.getY() + 84, vw - 8, 22);
-            pan[v].setBounds (vx, vr.getY() + 110, vw, vr.getHeight() - 112);
+            const int vx = vr.getX() + 4 + (v % perRow) * vw, vy = vr.getY() + 28 + (v / perRow) * 186;
+            vz[v].setBounds (vx + 3, vy, vw - 6, 24);
+            vt[v].setBounds (vx + 3, vy + 27, vw - 6, 24);
+            vd[v].setBounds (vx + 3, vy + 54, vw - 6, 24);
+            pan[v].setBounds (vx, vy + 80, vw, 102);
             pan[v].led = &lights[v];
         }
         std::vector<Knob*> ks; for (auto& k : pan) ks.push_back (&k); equalise (ks);
-        helpArea = { x0, vr.getBottom() + 6, w, 30 };
+        helpArea = { x0, vr.getBottom() + 6, w, 34 };
     }
     void paintExtra (Graphics& g) override
     {
@@ -348,7 +351,7 @@ private:
 class MatrixPage : public Page
 {
 public:
-    explicit MatrixPage (OBProcessor& p) : Page ("MODULATION MATRIX", 1220, 566), at (p.apvts)
+    explicit MatrixPage (OBProcessor& p) : Page ("MODULATION MATRIX", 1370, 600), at (p.apvts)
     {
         for (int s = 0; s < obm::kSlots; ++s) {
             for (auto* b : { &src[s], &via[s], &dst[s] }) addAndMakeVisible (*b);
@@ -366,27 +369,27 @@ public:
     {
         const int x0 = box.getX() + 16, w = box.getWidth() - 32;
         Rectangle<int> top (x0, box.getY() + 52, w, 146); heads.push_back ({ "LFO 2  -  FREE CONTROLLERS", top });
-        labels.push_back ({ "LFO 2 WAVE", { top.getX() + 20, top.getY() + 40, 140, 14 } });
-        lfoWave.setBounds (top.getX() + 20, top.getY() + 58, 140, 24);
-        speed.setBounds (top.getX() + 176, top.getY() + 22, 120, 122);
-        labels.push_back ({ "CC A", { top.getX() + 320, top.getY() + 40, 90, 14 } }); ccA.setBounds (top.getX() + 320, top.getY() + 58, 90, 24);
-        labels.push_back ({ "CC B", { top.getX() + 430, top.getY() + 40, 90, 14 } }); ccB.setBounds (top.getX() + 430, top.getY() + 58, 90, 24);
-        helpArea = { top.getX() + 540, top.getY() + 30, top.getWidth() - 560, 100 };
+        labels.push_back ({ "LFO 2 WAVE", { top.getX() + 20, top.getY() + 38, 150, 16 } });
+        lfoWave.setBounds (top.getX() + 20, top.getY() + 58, 150, 28);
+        speed.setBounds (top.getX() + 186, top.getY() + 22, 130, 122);
+        labels.push_back ({ "CC A", { top.getX() + 340, top.getY() + 38, 100, 16 } }); ccA.setBounds (top.getX() + 340, top.getY() + 58, 100, 28);
+        labels.push_back ({ "CC B", { top.getX() + 460, top.getY() + 38, 100, 16 } }); ccB.setBounds (top.getX() + 460, top.getY() + 58, 100, 28);
+        helpArea = { top.getX() + 590, top.getY() + 26, top.getWidth() - 610, 110 };
         Rectangle<int> mr (x0, top.getBottom() + 10, w, box.getBottom() - top.getBottom() - 26); heads.push_back ({ "SLOTS", mr });
         const int colW = (w - 24) / 2;
         for (int c = 0; c < 2; ++c) {
             const int cx = mr.getX() + 12 + c * colW, y = mr.getY() + 28;
-            const int ws[4] = { 140, 124, 120, 150 };
+            const int ws[4] = { 160, 136, 124, 168 };
             int x = cx + 26; const char* hd[4] = { "SOURCE", "VIA", "AMOUNT", "DESTINATION" };
-            for (int i = 0; i < 4; ++i) { labels.push_back ({ hd[i], { x, y, ws[i], 14 } }); x += ws[i] + 8; }
+            for (int i = 0; i < 4; ++i) { labels.push_back ({ hd[i], { x, y, ws[i], 16 } }); x += ws[i] + 8; }
             for (int r = 0; r < 8; ++r) {
-                const int s = c * 8 + r, ry = y + 20 + r * 36;
-                labels.push_back ({ String (s + 1), { cx, ry + 4, 22, 16 } });
+                const int s = c * 8 + r, ry = y + 22 + r * 38;
+                labels.push_back ({ String (s + 1), { cx, ry + 4, 22, 18 } });
                 x = cx + 26;
-                src[s].setBounds (x, ry, ws[0], 24); x += ws[0] + 8;
-                via[s].setBounds (x, ry, ws[1], 24); x += ws[1] + 8;
-                amt[s].setBounds (x, ry, ws[2], 24); x += ws[2] + 8;
-                dst[s].setBounds (x, ry, ws[3], 24);
+                src[s].setBounds (x, ry, ws[0], 28); x += ws[0] + 8;
+                via[s].setBounds (x, ry, ws[1], 28); x += ws[1] + 8;
+                amt[s].setBounds (x, ry, ws[2], 28); x += ws[2] + 8;
+                dst[s].setBounds (x, ry, ws[3], 28);
             }
         }
         equalise ({ &speed });
@@ -394,9 +397,10 @@ public:
     void paintExtra (Graphics& g) override
     {
         g.setColour (Look::get().dim); g.setFont (uiFont (11.0f, 1));
-        g.drawFittedText ("Every slot adds SOURCE x VIA x AMOUNT to its destination. LFO 1 is the MOD MIX wave and SPEED on the panel. "
+        g.drawFittedText ("Every slot adds SOURCE x VIA x AMOUNT to its destination, in the destination knob's own travel: AMOUNT 100 turns it through its whole range "
+                          "(cutoff at 0 + breath x 100 = cutoff at 10), AMOUNT 70 as far as 7 on the knob. LFO 1 is the MOD MIX wave and SPEED on the panel. "
                           "Breath is CC2, foot CC4, expression CC11; CC A and CC B are any two controllers you choose. "
-                          "Chorus, delay and reverb mix follow only the controllers and LFOs.", helpArea, Justification::centredLeft, 4);
+                          "Chorus, delay and reverb mix follow only the controllers and LFOs.", helpArea, Justification::centredLeft, 6);
     }
 private:
     Attach at;
@@ -757,7 +761,7 @@ class SettingsPage : public Page
 public:
     std::function<void()> onLook;                                   // the look changed: repaint everything
     std::function<void (std::function<void (Colour)>)> onEyedropper;
-    explicit SettingsPage (OBProcessor& p) : Page ("SETTINGS", 1040, 626), proc (p), at (p.apvts)
+    explicit SettingsPage (OBProcessor& p) : Page ("SETTINGS", 1340, 626), proc (p), at (p.apvts)
     {
         const char* tn[4] = { "THEMES", "LOOK", "HARDWARE", "EFFECTS" };
         for (int i = 0; i < 4; ++i) { tabKey[i].setButtonText (tn[i]); addAndMakeVisible (tabKey[i]); tabKey[i].onClick = [this, i] { showTab (i); }; }
@@ -821,7 +825,7 @@ public:
     void showTab (int t)
     {
         tab = t;
-        static const int hgt[4] = { 470, 470, 500, 420 };
+        static const int hgt[4] = { 520, 470, 540, 440 };
         boxH = hgt[jlimit (0, 3, t)]; resized();
         for (int i = 0; i < 4; ++i) tabKey[i].setToggleState (i == t, dontSendNotification);
         const bool th = t == 0, lk = t == 1, hw = t == 2, fx = t == 3;
@@ -865,31 +869,31 @@ public:
             g.setFont (uiFont (11.5f, 1)); g.drawFittedText ("The text colours of the theme in use. Surfaces (panel, sections, knobs, buttons, menus, screen, keys) are edited in THEMES.",
                                                          Rectangle<int> (box.getX() + 540, box.getY() + 92, 440, 60), Justification::topLeft, 3);
         } else if (tab == 2) {
-            static const char* hn[8] = { "FILTER CIRCUIT", "FILTER CAPACITORS", "LADDER TRANSISTORS", "OSCILLATOR CIRCUIT", "COUPLING CAPACITORS", "VOLUME STAGE  (RIGHT-CLICK VOLUME)", "MASTER STAGE  (RIGHT-CLICK MASTER)", "OVERSAMPLING" };
+            static const char* hn[8] = { "FILTER CIRCUIT", "FILTER CAPACITORS", "LADDER TRANSISTORS", "OSCILLATOR CIRCUIT", "COUPLING CAPACITORS", "VOLUME STAGE", "MASTER STAGE", "OVERSAMPLING" };
             static const char* hd[8] = {
-                "CEM3372: the Matrix-12's 4-pole OTA filter and its 15 modes. Transistor ladder: the Minimoog's 24 dB filter, softer and losing more bass with emphasis. CA3080 2-pole: the SEM / 8-Voice state-variable filter, 12 dB, it never self-oscillates.",
+                "CEM3372: the Matrix-12's 4-pole OTA filter and its 15 modes. Transistor ladder: the Minimoog's 24 dB filter, softer and losing more bass with emphasis. CA3080 2-pole: the SEM / 8-Voice state-variable filter, 12 dB, it never self-oscillates. All three equally loud.",
                 "The four filter capacitors of each voice card. Polystyrene: 1 % tolerance, the tightest peak. Polycarbonate: 2.5 %. Polyester (the tropical fish of the period): 5 % and more loss - the stages spread a little, the peak a little softer.",
                 "For the ladder. Early: all five transistor pairs matched. Late: only the top and bottom pairs matched - the middle stages offset a little, more even harmonics.",
                 "CEM3374 (Matrix-12) and CEM3340 (Memorymoog): chip cores, clean and stable. Discrete Minimoog: the saw slightly curved, round triangle tops, pulses that sag, more drift. Discrete SEM: in between.",
                 "In the voice outputs, the summing bus and the output. Black Gate: the cleanest. 70s electrolytic, 80s tantalum and polyester film: the corner, the slight smear and the trace of distortion of each.",
-                "The stage the VOLUME knob drives: the summing bus. Op-amp: the original, soft only when driven. Transformer: iron, thicker lows. Tube: a triode, even harmonics. Clean: no colour.",
-                "After MASTER: clean (as before), or an op-amp, transformer or tube stage that MASTER drives.",
+                "Also a right click on VOLUME. The stage the VOLUME knob drives: the summing bus. Op-amp: the original, soft only when driven. Transformer: iron, thicker lows. Tube: a triode, even harmonics. Clean: no colour.",
+                "Also a right click on MASTER. After MASTER: clean (as before), or an op-amp, transformer or tube stage that MASTER drives.",
                 "The voices run at 2x, 4x or 8x the host rate: higher is cleaner in the very top (sync, fast modulation, high notes). 4x takes about 1.8 times the CPU of 2x, 8x about 3.4 times." };
             for (int i = 0; i < 8; ++i) {
-                g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (hn[i], { hwBox[i].getX(), hwBox[i].getY() - 16, 400, 14 });
-                g.setFont (uiFont (11.0f, 1)); g.setColour (L.text.withAlpha (0.85f));
-                g.drawFittedText (hd[i], Rectangle<int> (hwBox[i].getRight() + 12, hwBox[i].getY() - 14, 230, 58), Justification::topLeft, 5, 0.9f);
+                g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (hn[i], { hwBox[i].getX(), hwBox[i].getY() - 20, 300, 18 });
+                g.setFont (uiFont (10.0f, 1)); g.setColour (L.text.withAlpha (0.85f));
+                g.drawFittedText (hd[i], Rectangle<int> (hwBox[i].getRight() + 14, hwBox[i].getY() - 20, 350, 96), Justification::topLeft, 6, 1.0f);
             }
         } else {
             static const char* fn[3] = { "REVERB TYPE", "BBD FILTERS", "BBD HISS" };
             static const char* fd[3] = {
-                "The PlateVerb algorithms: plate, room, chamber, hall and 480, with PlateVerb's input tone, diffusion, modulation and surfaces. Also on the panel.",
+                "The Lexicon 480L's own programs: PLATE = 4.1 A Plate, ROOM = 2.2 Large Room, CHAMBER = 2.8 Large Chamber, HALL = 1.1 Large Hall, 480 = 11.1 Large Random Hall. Choosing one loads its decay, pre-delay and damping. All five equally loud. Also on the panel.",
                 "Chorus and flanger are bucket-brigade (MN3009-class) models: two BBDs swept 180 degrees apart, a filter before and after each, the BBD's soft saturation and the highs it loses as its clock slows. Vintage: 8 kHz filters, as in the period units. Wide: 12 kHz.",
                 "The BBDs' own hiss, very low. Off by default." };
             for (int i = 0; i < 3; ++i) {
-                g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (fn[i], { fxBox[i].getX(), fxBox[i].getY() - 16, 300, 14 });
-                g.setFont (uiFont (11.5f, 1)); g.setColour (L.text.withAlpha (0.85f));
-                g.drawFittedText (fd[i], Rectangle<int> (fxBox[i].getRight() + 16, fxBox[i].getY() - 14, 560, 56), Justification::topLeft, 4, 0.9f);
+                g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (fn[i], { fxBox[i].getX(), fxBox[i].getY() - 20, 300, 18 });
+                g.setFont (uiFont (10.5f, 1)); g.setColour (L.text.withAlpha (0.85f));
+                g.drawFittedText (fd[i], Rectangle<int> (fxBox[i].getRight() + 16, fxBox[i].getY() - 20, 900, 84), Justification::topLeft, 4, 1.0f);
             }
         }
     }
@@ -922,8 +926,8 @@ public:
         int li = 0; for (auto* ch : lookChips) { ch->setBounds (x0 + 4 + (li / 5) * 250, y0 + 34 + (li % 5) * 40, 40, 26); ++li; }
         textSize.setBounds (x0 + 4, y0 + 270, 300, 22); resetLook.setBounds (x0 + 4, y0 + 320, 130, 24);
         // HARDWARE: two columns
-        for (int i = 0; i < 8; ++i) hwBox[i].setBounds (x0 + 4 + (i / 4) * 500, y0 + 34 + (i % 4) * 100, 230, 26);
-        for (int i = 0; i < 3; ++i) fxBox[i].setBounds (x0 + 4, y0 + 34 + i * 100, 230, 26);
+        for (int i = 0; i < 8; ++i) hwBox[i].setBounds (x0 + 4 + (i / 4) * 650, y0 + 38 + (i % 4) * 110, 270, 28);
+        for (int i = 0; i < 3; ++i) fxBox[i].setBounds (x0 + 4, y0 + 38 + i * 110, 270, 28);
         // the X stays on top
         for (auto* c : getChildren()) if (dynamic_cast<CloseX*> (c) != nullptr) c->toFront (false);
     }
@@ -1089,11 +1093,11 @@ private:
     }
     void askSave()
     {
-        auto* w = new AlertWindow ("SAVE PRESET", "The sound with all its settings: oscillators, filter, contours, modulation, matrix, effects and arpeggiator. (Zones, voices and the hardware settings stay with the session.)", MessageBoxIconType::NoIcon, this);
+        auto* w = new AlertWindow ("SAVE PRESET", "Everything: the sound, the matrix, effects and arpeggiator, the zones and voices, the hardware and settings, and the theme.", MessageBoxIconType::NoIcon, this);
         w->addTextEditor ("name", proc.presetName.isEmpty() ? String ("NEW SOUND") : proc.presetName, "NAME");
         w->addButton ("SAVE", 1, KeyPress (KeyPress::returnKey)); w->addButton ("CANCEL", 0, KeyPress (KeyPress::escapeKey));
         w->enterModalState (true, ModalCallbackFunction::create ([this, w] (int r) {
-            if (r == 1 && proc.saveUserPreset (w->getTextEditorContents ("name"))) { user = OBProcessor::userPresets(); selCat = cats.indexOf ("USER"); refill(); showCurrent(); if (onLoaded) onLoaded(); }
+            if (r == 1 && proc.saveUserPreset (w->getTextEditorContents ("name"), Look::get().toLine())) { user = OBProcessor::userPresets(); selCat = cats.indexOf ("USER"); refill(); showCurrent(); if (onLoaded) onLoaded(); }
         }), true);
     }
     void askDelete()
@@ -1180,7 +1184,7 @@ private:
 class OBEditor : public AudioProcessorEditor, public DragAndDropContainer, private Timer
 {
 public:
-    static constexpr int kW = 1400, kH = 730, kKb = 124;
+    static constexpr int kW = 1400, kH = 800, kKb = 124;
     explicit OBEditor (OBProcessor& p) : AudioProcessorEditor (p), proc (p), at (p.apvts), zonesPage (p), matrixPage (p), arpPage (p),
                                          settings (p), browser (p), keys (p.keyState)
     {
@@ -1206,8 +1210,6 @@ public:
         keysKey.setButtonText ("KEYS"); keysKey.setTooltip ("A keyboard to play with the mouse"); content.addAndMakeVisible (keysKey);
         keysKey.onClick = [this] { setKeyboard (! kbOpen); };
         content.addChildComponent (keys);
-        content.addAndMakeVisible (caps); at.box (caps, "caps");
-        caps.setTooltip ("The capacitors in the voice outputs, the summing bus and the output stage");
         settingsKey.setButtonText ("SETTINGS"); settingsKey.onClick = [this] { showSettings (! settings.isVisible()); };
         content.addAndMakeVisible (settingsKey);
         for (auto* b : { &zoomOut, &zoomIn, &zoomPct }) content.addAndMakeVisible (*b);
@@ -1262,7 +1264,7 @@ public:
         fxOn[0].setButtonText ("ON"); fxOn[1].setButtonText ("ON"); fxOn[2].setButtonText ("ON");
         word (fxOn[0], "fxmodon"); word (fxOn[1], "dlon"); word (fxOn[2], "rvon");
         content.addAndMakeVisible (fxType); at.box (fxType, "fxmodtype");
-        content.addAndMakeVisible (rvType); at.box (rvType, "rvtype"); rvType.setTooltip ("The PlateVerb algorithm");
+        content.addAndMakeVisible (rvType); at.box (rvType, "rvtype"); rvType.setTooltip ("The 480L program: choosing one loads its decay, pre-delay and damping");
         dlSync.setButtonText ("SYNC"); dlPing.setButtonText ("PING-PONG"); word (dlSync, "dlsync"); word (dlPing, "dlping");
         auto& R = proc.apvts;
         auto rangeOf = [&R] (const char* id) { return R.getParameterRange (id); };
@@ -1296,7 +1298,7 @@ public:
 
         setResizable (true, true);
         updateConstrainer();
-        setSize (kW, kH);
+        setSize (kW, kH); shownLook = proc.lookSerial.load();
         display.text = proc.presetName.isEmpty() ? String ("PRESETS") : proc.presetName;
         startTimerHz (30);
     }
@@ -1334,10 +1336,10 @@ private:
             tex::paint (g, SHeader, Rectangle<float> (0, 0, (float) getWidth(), 50.0f), 0);
             g.setColour (Colours::black.withAlpha (0.55f)); g.fillRect (0.0f, 50.0f, (float) getWidth(), 1.2f);
             g.setColour (Colours::white.withAlpha (0.07f)); g.fillRect (0.0f, 51.2f, (float) getWidth(), 1.0f);
-            g.setColour (Colours::black.withAlpha (0.35f)); g.setFont (uiFont (30.0f, 2)); g.drawText ("OBM-8", 20, 11, 140, 36, Justification::left);
-            g.setColour (L.headText); g.drawText ("OBM-8", 20, 10, 140, 36, Justification::left);
-            g.setColour (L.headText.withAlpha (0.7f)); g.setFont (uiFont (10.5f, 1));
-            g.drawText ("12 VOICES  -  ANALOG CIRCUITS", 152, 22, 300, 14, Justification::left);
+            g.setColour (Colours::black.withAlpha (0.35f)); g.setFont (uiFont (22.0f, 2)); g.drawText ("OBM-32", 20, 8, 170, 36, Justification::left);
+            g.setColour (L.headText); g.drawText ("OBM-32", 20, 7, 170, 36, Justification::left);
+            g.setColour (L.headText.withAlpha (0.7f)); g.setFont (uiFont (10.0f, 1));
+            g.drawText ("32 VOICES  -  ANALOG CIRCUITS", 180, 18, 260, 16, Justification::left);
             for (auto& s : sections) {
                 draw3d::plate (g, SSection, s.second.toFloat(), 6);
                 g.setColour (L.text); g.setFont (uiFont (12.0f, 2));
@@ -1399,17 +1401,18 @@ private:
     void layout()
     {
         auto& S = content.sections; S.clear(); auto& Lb = content.labels; Lb.clear();
-        const int pad = 10, R = 107, head = 24;
+        const int pad = 10, R = 119, head = 24;
         // header: page keys, presets, capacitors, zoom, settings
-        int x = 468;
-        const int kw[3] = { 64, 70, 44 };
-        for (int i = 0; i < 3; ++i) { pageKey[i].setBounds (x, 13, kw[i], 24); x += kw[i] + 6; }
-        x += 8;
-        prevKey.setBounds (x, 13, 26, 24); display.setBounds (x + 28, 10, 186, 30); nextKey.setBounds (x + 216, 13, 26, 24); x += 254;
-        Lb.push_back ({ "CAPS", { x, 18, 40, 14 } }); caps.setBounds (x + 42, 13, 126, 24); x += 178;
-        keysKey.setBounds (x, 13, 56, 24);
-        zoomOut.setBounds (kW - 226, 13, 22, 24); zoomPct.setBounds (kW - 202, 13, 46, 24); zoomIn.setBounds (kW - 154, 13, 22, 24);
-        settingsKey.setBounds (kW - 116, 13, 96, 24);
+        // buttons as wide as their words, all the same height
+        auto tw = [] (Button& k) { return (int) GlyphArrangement::getStringWidth (uiFont (12.0f, 2), k.getButtonText()) + 22; };
+        int x = 440;
+        for (int i = 0; i < 3; ++i) { const int w = tw (pageKey[i]); pageKey[i].setBounds (x, 12, w, 26); x += w + 6; }
+        x += 10;
+        prevKey.setBounds (x, 12, 28, 26); display.setBounds (x + 31, 8, 230, 34); nextKey.setBounds (x + 264, 12, 28, 26); x += 304;
+        keysKey.setBounds (x, 12, tw (keysKey), 26);
+        const int sw = tw (settingsKey);
+        settingsKey.setBounds (kW - 18 - sw, 12, sw, 26);
+        zoomIn.setBounds (settingsKey.getX() - 36, 12, 28, 26); zoomPct.setBounds (zoomIn.getX() - 62, 12, 58, 26); zoomOut.setBounds (zoomPct.getX() - 32, 12, 28, 26);
 
         const int top = 52;
         Rectangle<int> osc (pad, top, 646, 3 * R + head + 4); S.push_back ({ "OSCILLATORS  -  MIXER", osc });
@@ -1449,7 +1452,7 @@ private:
         Rectangle<int> fxr[3] = { { pad, fy, slot * 5, fh }, { pad + slot * 5 + pad, fy, slot * 4, fh }, { pad + slot * 9 + 2 * pad, fy, kW - 3 * pad - slot * 9 - pad, fh } };
         S.push_back ({ "CHORUS  -  FLANGER", fxr[0] }); S.push_back ({ "DELAY", fxr[1] }); S.push_back ({ "REVERB", fxr[2] });
         fxOn[0].setBounds (fxr[0].getRight() - 158, fy + 3, 40, 20); fxType.setBounds (fxr[0].getRight() - 112, fy + 3, 104, 20);
-        fxOn[1].setBounds (fxr[1].getRight() - 186, fy + 3, 40, 20); dlSync.setBounds (fxr[1].getRight() - 142, fy + 3, 50, 20); dlPing.setBounds (fxr[1].getRight() - 88, fy + 3, 80, 20);
+        fxOn[1].setBounds (fxr[1].getRight() - 206, fy + 3, 42, 20); dlSync.setBounds (fxr[1].getRight() - 160, fy + 3, 58, 20); dlPing.setBounds (fxr[1].getRight() - 98, fy + 3, 90, 20);
         fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20); rvType.setBounds (fxr[2].getRight() - 150, fy + 3, 98, 20);
         auto row = [&] (Rectangle<int> r, std::initializer_list<Knob*> ks) {
             const int n = (int) ks.size(), w = (r.getWidth() - 8) / n; int i = 0;
@@ -1512,6 +1515,10 @@ private:
     {
         const bool fl = (int) proc.apvts.getRawParameterValue ("fxmodtype")->load() == 1, sy = proc.apvts.getRawParameterValue ("dlsync")->load() > 0.5f;
         if (fl != shownFl || sy != shownSync) updateVisibility();
+        if (proc.lookSerial.load() != shownLook) {          // a preset of yours brought its theme
+            shownLook = proc.lookSerial.load();
+            if (Look::get().fromLine (proc.pendingLook)) { lnf.refresh(); settings.refresh(); repaintAll(); }
+        }
         const String pn = proc.presetName.isEmpty() ? "PRESETS" : proc.presetName;
         if (display.text != pn) { display.text = pn; display.repaint(); if (browser.isVisible()) browser.repaint(); }
         const int vs = (int) proc.apvts.getRawParameterValue ("volstage")->load(), ms = (int) proc.apvts.getRawParameterValue ("mststage")->load();
@@ -1528,7 +1535,7 @@ private:
     BoxLnF lnf;
     Attach at;
     Word pageKey[3], settingsKey, zoomOut, zoomIn, zoomPct, prevKey, nextKey, keysKey;
-    Box mode, modWave, caps, fxType, rvType;
+    Box mode, modWave, fxType, rvType;
     ProgramDisplay display;
     Knob oRange[3], oTune[3], oPw[3], oLvl[3], noise, cut, emph, contour, ktrk, fEnv[4], aEnv[4], glide, modmix, modspeed, modamt, vel, bend, drift, spread;
     StageKnob vol, master;
@@ -1538,7 +1545,7 @@ private:
     SettingsPage settings; Browser browser; Keys keys; EyeDropper dropper;
     std::unique_ptr<TooltipWindow> tooltips;
     float scale = 1.0f;
-    int openPage = -1, shownCounts = -1, shownVs = -1, shownMs = -1; bool kbOpen = false;
+    int openPage = -1, shownCounts = -1, shownVs = -1, shownMs = -1, shownLook = 0; bool kbOpen = false;
     bool shownFl = false, shownSync = false;
 };
 

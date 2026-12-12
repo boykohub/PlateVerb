@@ -171,7 +171,7 @@ struct Look
     }
 
     // ---------------------------------------------------------------- files
-    static File dir() { auto d = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("OBM-8"); d.createDirectory(); return d; }
+    static File dir() { return obmDataDir(); }
     static File file() { return dir().getChildFile ("Look.xml"); }
     static File themeDir() { return dir().getChildFile ("Themes"); }
     static StringArray userThemes() { StringArray r; for (auto& f : themeDir().findChildFiles (File::findFiles, false, "*.xml")) r.add (f.getFileNameWithoutExtension()); r.sortNatural(); return r; }
@@ -206,6 +206,23 @@ struct Look
         XmlElement x ("OBM8Look"); x.setAttribute ("textScale", textScale); x.setAttribute ("edited", edited);
         x.addChildElement (themeXml().release());
         x.writeTo (file());
+    }
+    // the whole look as one line of XML (for presets), and back
+    String toLine() const
+    {
+        XmlElement x ("OBM8Look"); x.setAttribute ("textScale", textScale); x.setAttribute ("edited", edited);
+        x.addChildElement (themeXml().release());
+        return x.toString (XmlElement::TextFormat().singleLine().withoutHeader());
+    }
+    bool fromLine (const String& s)
+    {
+        auto x = XmlDocument::parse (s); if (x == nullptr || ! x->hasTagName ("OBM8Look")) return false;
+        textScale = (float) x->getDoubleAttribute ("textScale", textScale);
+        if (auto* t = x->getChildByName ("OBM8Theme")) {
+            const String n = t->getStringAttribute ("name"); const int bi = builtinNames().indexOf (n);
+            applyBuiltin (bi >= 0 ? bi : 0); readTheme (*t); edited = x->getBoolAttribute ("edited", false);
+        }
+        touch (-1); save(); return true;
     }
     void load()
     {

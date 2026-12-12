@@ -1,4 +1,4 @@
-name: Build OBM8
+name: Build OBM32
 on:
   workflow_dispatch:
   push:
@@ -7,15 +7,15 @@ on:
       - 'OBM8/**'
       - 'Source/**'
       - 'CMakeLists.txt'
-      - '.github/workflows/build-OBM8.yml'
+      - '.github/workflows/build-OBM32.yml'
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - run: cmake -B build -A x64
-      - run: cmake --build build --config Release --target OBM8_VST3
+      - run: cmake --build build --config Release --target OBM32_VST3
       - uses: actions/upload-artifact@v4
         with:
-          name: OBM8-VST3
-          path: build/OBM8_artefacts/Release/VST3
+          name: OBM32-VST3
+          path: build/OBM32_artefacts/Release/VST3

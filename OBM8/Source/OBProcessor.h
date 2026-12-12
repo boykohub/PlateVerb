@@ -1,5 +1,5 @@
-// OBM-8 processor: parameters, MIDI zones (Matrix-12 style: channel, key range, transpose, voice assignment),
-// the arpeggiator, the 12 voices at 2x, the analog bus, the effects and the output stage.
+// OBM-32 processor: parameters, MIDI zones (Matrix-12 style: channel, key range, transpose, voice assignment),
+// the arpeggiator, the 32 voices at 2x, the analog bus, the effects and the output stage.
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
@@ -191,6 +191,16 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
 
 #include "OBPresets.h"
 
+// Documents/BD Plugins/OBM-32: presets, themes and the look. The OBM-8's folder is copied over the first time.
+inline File obmDataDir()
+{
+    const auto base = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins");
+    const auto d = base.getChildFile ("OBM-32"), old = base.getChildFile ("OBM-8");
+    if (! d.isDirectory() && old.isDirectory()) old.copyDirectoryTo (d);
+    d.createDirectory();
+    return d;
+}
+
 //==============================================================================
 class OBProcessor : public AudioProcessor, private AsyncUpdater
 {
@@ -207,14 +217,17 @@ public:
             const char* k[4] = { "zone", "pan", "trans", "det" };
             for (int i = 0; i < 4; ++i) vpp[v][i] = apvts.getRawParameterValue (vid (v, k[i]));
             voices[v].init ((uint32_t) (v * 7919 + 17), v);
-            voices[v].spreadPos = ((v % 2) ? 1.0 : -1.0) * (0.3 + 0.7 * (v / 2) / 5.0);
+            voices[v].spreadPos = ((v % 2) ? 1.0 : -1.0) * (0.3 + 0.7 * ((v % 12) / 2) / 5.0);   // the 12 spread places, repeated
         }
         for (int s = 0; s < obm::kSlots; ++s) {
             const char* k[4] = { "src", "via", "amt", "dst" };
             for (int i = 0; i < 4; ++i) mp[s][i] = apvts.getRawParameterValue (mid (s, k[i]));
         }
+        knownRvType = (int) G (P_rvtype);
+        apvts.addParameterListener ("rvtype", &rvListener);
     }
-    const String getName() const override { return "OBM-8"; }
+    ~OBProcessor() override { apvts.removeParameterListener ("rvtype", &rvListener); }
+    const String getName() const override { return "OBM-32"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     double getTailLengthSeconds() const override { return 8.0; }
@@ -257,7 +270,23 @@ public:
         pendingLatency.store ((int) std::round (os->getLatencyInSamples()));
         triggerAsyncUpdate();
     }
-    void handleAsyncUpdate() override { setLatencySamples (pendingLatency.load()); }
+    void handleAsyncUpdate() override
+    {
+        setLatencySamples (pendingLatency.load());
+        // a reverb type chosen by hand: its 480L program's decay, pre-delay and damping onto the knobs
+        const int t = (int) G (P_rvtype);
+        if (knownRvType >= 0 && t != knownRvType) {
+            knownRvType = t;
+            auto set = [this] (const char* id, double val) { if (auto* rp = apvts.getParameter (id)) { rp->beginChangeGesture(); rp->setValueNotifyingHost (rp->convertTo0to1 ((float) val)); rp->endChangeGesture(); } };
+            set ("rvdecay", obm::revDefaultDecay (t)); set ("rvpre", obm::revDefaultPre (t)); set ("rvdamp", obm::revDefaultDamp (t)); set ("rvsize", 100.0);
+        } else if (knownRvType < 0) knownRvType = t;
+    }
+    struct RvListener : AudioProcessorValueTreeState::Listener
+    {
+        OBProcessor& o; explicit RvListener (OBProcessor& p) : o (p) {}
+        void parameterChanged (const String&, float) override { o.triggerAsyncUpdate(); }
+    } rvListener { *this };
+    int knownRvType = -1;
     // SETTINGS > HARDWARE: every voice card rebuilt with the chosen circuit
     void applyHardware()
     {
@@ -357,32 +386,74 @@ public:
         lfoPh[1] += patch.lfo2Speed * n / fsHost; lfoPh[1] -= std::floor (lfoPh[1]);
     }
 
-    void getStateInformation (MemoryBlock& d) override { auto st = apvts.copyState(); st.setProperty ("preset", presetName, nullptr); if (auto x = st.createXml()) copyXmlToBinary (*x, d); }
+    // the session: every parameter, the preset's name, and the format of the matrix amounts (2 = in knob travel)
+    void getStateInformation (MemoryBlock& d) override
+    {
+        auto st = apvts.copyState(); st.setProperty ("preset", presetName, nullptr); st.setProperty ("fmt", 2, nullptr);
+        if (auto x = st.createXml()) copyXmlToBinary (*x, d);
+    }
     void setStateInformation (const void* d, int s) override
     {
         if (auto x = getXmlFromBinary (d, s)) if (x->hasTagName (apvts.state.getType())) {
-            auto st = ValueTree::fromXml (*x); presetName = st.getProperty ("preset", "").toString(); apvts.replaceState (st);
+            auto st = ValueTree::fromXml (*x); presetName = st.getProperty ("preset", "").toString();
+            const bool legacy = ! st.hasProperty ("fmt");
+            knownRvType = -1;
+            apvts.replaceState (st);
+            if (legacy) {                       // a session from the OBM-8: its matrix amounts in the old scales
+                std::map<String, float> v;
+                for (auto* p : getParameters()) if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) v[rp->getParameterID()] = rp->convertFrom0to1 (rp->getValue());
+                convertLegacy (v);
+                for (int sl = 0; sl < obm::kSlots; ++sl) if (auto* rp = apvts.getParameter (mid (sl, "amt"))) rp->setValueNotifyingHost (rp->convertTo0to1 (v[mid (sl, "amt")]));
+            }
+            knownRvType = (int) G (P_rvtype);
         }
     }
 
-    // presets change the sound only: zones, voices, the hardware (capacitors, circuits, stages, oversampling) and
-    // master stay as you set them
-    static bool isSetting (const String& id)
+    // The OBM-8 matrix scaled each destination its own way (cutoff 5 octaves, times 3 octaves, pulse width
+    // +-45 %, levels and volume on top of the squared knob). Now 100 = the knob's whole travel. Presets and
+    // sessions made before are converted so that they sound as they did, at full source.
+    static void convertLegacy (std::map<String, float>& v)
     {
-        static const StringArray hw { "caps", "master", "osq", "hwfilt", "hwfcap", "hwpairs", "hwvco", "volstage", "mststage", "bbdnoise", "bbdbw" };
-        return id.startsWithChar ('z') || (id.startsWithChar ('v') && id != "vel" && id != "vol" && id != "volstage") || hw.contains (id);
+        auto get = [&v] (const String& id, float def) { auto f = v.find (id); return f != v.end() ? f->second : def; };
+        const auto& CR = obm::cutRange(); const auto& TR = obm::timeRange(); const auto& LR = obm::lfoRange();
+        const char* tId[6] = { "fa", "fd", "fr", "aa", "ad", "ar" }; const float tDef[6] = { 0.4f, 1.5f, 0.9f, 0.01f, 1.0f, 0.6f };
+        for (int s = 0; s < obm::kSlots; ++s) {
+            const String A = mid (s, "amt");
+            const double a = get (A, 0.0f) * 0.01; const int d = (int) get (mid (s, "dst"), 0.0f);
+            if (a == 0.0 || d == 0) continue;
+            double n = a;
+            auto sq = [] (double knob, double add) { return std::sqrt (std::clamp (knob * knob + add, 0.0, 1.0)) - knob; };
+            switch (d) {
+                case obm::DPw1: case obm::DPw2: case obm::DPw3: n = a * 0.5; break;
+                case obm::DCutoff: { const double c = get ("cut", 2400.0f); n = CR.toN (std::clamp (c * std::exp2 (5.0 * a), 20.0, 20000.0)) - CR.toN (c); break; }
+                case obm::DLvl1: case obm::DLvl2: case obm::DLvl3: { const int o = d - obm::DLvl1; n = sq (get ("osc" + String (o + 1) + "lvl", o < 2 ? 7.0f : 0.0f) / 10.0, a); break; }
+                case obm::DNoise:  n = sq (get ("noise", 0.0f) / 10.0, a); break;
+                case obm::DModAmt: n = sq (get ("modamt", 0.0f) / 10.0, a); break;
+                case obm::DAmp:    { const double vo = get ("vol", 8.0f) / 10.0; n = vo * std::sqrt (std::max (0.0, 1.0 + a)) - vo; break; }
+                case obm::DLfo1Rate: { const double r = get ("modspeed", 5.0f); n = LR.toN (std::clamp (r * std::exp2 (3.0 * a), 0.05, 40.0)) - LR.toN (r); break; }
+                case obm::DLfo2Rate: { const double r = get ("lfo2speed", 1.0f); n = LR.toN (std::clamp (r * std::exp2 (3.0 * a), 0.05, 40.0)) - LR.toN (r); break; }
+                case obm::DFAtt: case obm::DFDec: case obm::DFRel: case obm::DAAtt: case obm::DADec: case obm::DARel: {
+                    const int k = d - obm::DFAtt; const double t = get (tId[k], tDef[k]);
+                    n = TR.toN (std::clamp (t * std::exp2 (3.0 * std::clamp (a, -1.0, 1.0)), 0.001, 10.0)) - TR.toN (t); break; }
+                default: break;
+            }
+            v[A] = (float) std::clamp (std::round (n * 1000.0) / 10.0, -100.0, 100.0);
+        }
     }
+    // A preset is the whole instrument: the sound, the zones and voices, the hardware, the effects and the
+    // settings. Anything a preset does not list goes back to its default.
     void applyValues (const String& values, const String& name)
     {
         std::map<String, float> v;
-        for (auto& tok : StringArray::fromTokens (values, " ", "")) {
+        for (auto& tok : StringArray::fromTokens (values.upToFirstOccurrenceOf ("\n", false, false), " ", "")) {
             const int eq = tok.indexOfChar ('='); if (eq <= 0) continue;
             v[tok.substring (0, eq)] = tok.substring (eq + 1).getFloatValue();
         }
+        if (v.find ("fmt") == v.end()) convertLegacy (v);
+        knownRvType = v.count ("rvtype") ? (int) v["rvtype"] : obm::RvHall;     // the preset's own reverb settings stay
         for (auto* p : getParameters())
             if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
                 const String id = rp->getParameterID();
-                if (isSetting (id)) continue;
                 auto f = v.find (id);
                 const float norm = f != v.end() ? rp->convertTo0to1 (f->second) : rp->getDefaultValue();
                 rp->beginChangeGesture(); rp->setValueNotifyingHost (norm); rp->endChangeGesture();
@@ -395,8 +466,8 @@ public:
         if (i < 0 || i >= (int) all.size()) return;
         applyValues (all[(size_t) i].values, all[(size_t) i].name);
     }
-    // user presets: one text file each in Documents/BD Plugins/OBM-8/Presets
-    static File userDir() { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("OBM-8").getChildFile ("Presets"); }
+    // user presets: one text file each in Documents/BD Plugins/OBM-32/Presets
+    static File userDir() { return obmDataDir().getChildFile ("Presets"); }
     static StringArray userPresets()
     {
         StringArray r;
@@ -405,31 +476,36 @@ public:
     }
     String currentValues() const
     {
-        String out;
+        String out ("fmt=2 ");
         for (auto* p : const_cast<OBProcessor*> (this)->getParameters())
             if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
                 const String id = rp->getParameterID();
-                if (isSetting (id)) continue;
                 const float val = rp->convertFrom0to1 (rp->getValue());
                 if (std::abs (rp->getValue() - rp->getDefaultValue()) < 1.0e-6f) continue;
                 out << id << "=" << String (val, 4) << " ";
             }
         return out.trim();
     }
-    bool saveUserPreset (const String& rawName)
+    // lookXml: the theme (every surface and text colour, and the text size), kept with the preset
+    bool saveUserPreset (const String& rawName, const String& lookXml = {})
     {
         const String name = File::createLegalFileName (rawName.trim());
         if (name.isEmpty()) return false;
         userDir().createDirectory();
-        const bool ok = userDir().getChildFile (name + ".obm8").replaceWithText (currentValues());
+        const bool ok = userDir().getChildFile (name + ".obm8").replaceWithText (currentValues() + (lookXml.isNotEmpty() ? "\n" + lookXml : String()));
         if (ok) presetName = name;
         return ok;
     }
     void loadUserPreset (const String& name)
     {
         const File f = userDir().getChildFile (name + ".obm8");
-        if (f.existsAsFile()) applyValues (f.loadFileAsString(), name);
+        if (! f.existsAsFile()) return;
+        const String txt = f.loadFileAsString();
+        applyValues (txt, name);
+        const String look = txt.fromFirstOccurrenceOf ("\n", false, false).trim();
+        if (look.startsWithChar ('<')) { pendingLook = look; ++lookSerial; }
     }
+    String pendingLook; std::atomic<int> lookSerial { 0 };      // a preset's theme, for the editor to apply
     bool deleteUserPreset (const String& name) { return userDir().getChildFile (name + ".obm8").deleteFile(); }
 
     AudioProcessorValueTreeState apvts;
@@ -454,18 +530,18 @@ private:
             p.tune[o] = G (P_osc1tune + o);
             p.waves[o] = (B (P_osc1saw + o) ? obm::WSaw : 0) | (B (P_osc1tri + o) ? obm::WTri : 0) | (B (P_osc1pul + o) ? obm::WPulse : 0);
             p.pw[o] = G (P_osc1pw + o) * 0.01;
-            const double lv = G (P_osc1lvl + o) / 10.0; p.level[o] = lv * lv;
+            p.lvlN[o] = G (P_osc1lvl + o) / 10.0;
         }
         p.sync2 = B (P_sync); p.osc3Kb = B (P_o3kb); p.osc3Lo = B (P_o3lo);
-        const double nz = G (P_noise) / 10.0; p.noise = nz * nz; p.pink = B (P_pink);
-        p.mode = (int) G (P_mode); p.cutoff = G (P_cut); p.emphasis = G (P_emph) / 10.0;
+        p.noiseN = G (P_noise) / 10.0; p.pink = B (P_pink);
+        p.mode = (int) G (P_mode); p.cutN = obm::cutRange().toN (G (P_cut)); p.emphasis = G (P_emph) / 10.0;
         p.contour = G (P_contour) / 10.0; p.keytrack = G (P_ktrk) / 100.0;
         p.fa = G (P_fa); p.fd = G (P_fd); p.fs = G (P_fs) / 10.0; p.fr = G (P_fr);
         p.aa = G (P_aa); p.ad = G (P_ad); p.as = G (P_as) / 10.0; p.ar = G (P_ar);
         p.glide = G (P_glide); p.glideOn = B (P_glon);
-        p.modMix = G (P_modmix) / 10.0; const double ma = G (P_modamt) / 10.0; p.modAmt = ma * ma;
+        p.modMix = G (P_modmix) / 10.0; p.modAmtN = G (P_modamt) / 10.0;
         p.oscMod = B (P_oscmod); p.filtMod = B (P_filtmod);
-        p.velocity = G (P_vel) / 100.0; const double vo = G (P_vol) / 10.0; p.volume = vo * vo;
+        p.velocity = G (P_vel) / 100.0; p.volN = G (P_vol) / 10.0;
         p.bend = G (P_bend); p.drift = G (P_drift) / 100.0 * 2.0;
         p.modWave = (int) G (P_modwave); p.modSpeed = G (P_modspeed);
         p.lfo2Wave = (int) G (P_lfo2wave); p.lfo2Speed = G (P_lfo2speed);
