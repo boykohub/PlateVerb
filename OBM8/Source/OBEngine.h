@@ -10,11 +10,12 @@
 #include <algorithm>
 #include <array>
 #include <vector>
+#include <memory>
 #include "Engine.h"        // Flexiverb building blocks: pv::Line, pv::TankAlgo
 
 namespace obm {
 
-constexpr int kVoices = 12, kZones = 6, kModes = 15, kSlots = 16, kTick = 16;
+constexpr int kVoices = 12, kZones = 6, kModes = 15, kSlots = 16, kTick = 16;   // kTick: control step at 2x (scaled with the oversampling)
 constexpr double kPi = 3.14159265358979323846;
 
 inline const char* modeName (int m)
@@ -33,6 +34,23 @@ inline const float* modeMix (int m)
         { 0, 1, -2, 1, 0 }, { 0, 1, -3, 3, -1 }, { 0, 1, -2, 2, 0 }, { 0, 1, -3, 6, -4 } };
     return c[std::clamp (m, 0, kModes - 1)];
 }
+
+// ------------------------------------------------------------------ hardware: the components the voices are built from
+// The filter circuit, its capacitors, the ladder's transistor pairs and the oscillator circuit, as used in the
+// Matrix-12, the Minimoog, the Memorymoog and the Oberheim SEM / 8-Voice. Chosen in SETTINGS > HARDWARE.
+enum FilterType { FtCem = 0, FtLadder, FtSem, kFilterTypes };
+inline const char* filterTypeName (int t)
+{
+    static const char* n[] = { "CEM3372 4-POLE (MATRIX-12)", "TRANSISTOR LADDER (MINIMOOG)", "CA3080 2-POLE (SEM / 8-VOICE)" };
+    return n[std::clamp (t, 0, kFilterTypes - 1)];
+}
+enum FilterCaps { FcPolystyrene = 0, FcPolycarbonate, FcPolyester, kFilterCaps };
+inline const char* filterCapsName (int t) { static const char* n[] = { "POLYSTYRENE", "POLYCARBONATE", "POLYESTER (TROPICAL FISH)" }; return n[std::clamp (t, 0, kFilterCaps - 1)]; }
+enum LadderPairs { LpEarly = 0, LpLate, kLadderPairs };
+inline const char* ladderPairsName (int t) { static const char* n[] = { "EARLY: ALL PAIRS MATCHED", "LATE: TOP + BOTTOM MATCHED" }; return n[std::clamp (t, 0, kLadderPairs - 1)]; }
+enum VcoType { VcCem3374 = 0, VcCem3340, VcMoog, VcSem, kVcoTypes };
+inline const char* vcoTypeName (int t) { static const char* n[] = { "CEM3374 (MATRIX-12)", "CEM3340 (MEMORYMOOG)", "DISCRETE (MINIMOOG)", "DISCRETE (SEM / 8-VOICE)" }; return n[std::clamp (t, 0, kVcoTypes - 1)]; }
+struct Hardware { int filter = FtCem, fcaps = FcPolystyrene, ladder = LpEarly, vco = VcCem3374; };
 
 // ------------------------------------------------------------------ fast maths
 inline double ftanh (double x)                       // Pade tanh, exact to 0.3 % below |x| = 2, saturates at 3
@@ -98,6 +116,9 @@ struct Osc
 {
     double phase = 0.0, wrapFrac = -1.0;
     float buf[8] {}; int n = 0;
+    // the oscillator circuit: saw curvature (a discrete core's capacitor does not charge perfectly linearly),
+    // rounded triangle peaks (a discrete waveshaper), pulse tops that sag (AC coupling). All 0 = CEM chip.
+    double curv = 0.0, triRound = 0.0, tiltA = 0.0, tiltS = 0.0;
     static constexpr float kPul = 0.9f, kTri = 1.1f;
     inline void step (double frac, float h) { for (int m = -1; m <= 2; ++m) buf[(n + m) & 7] += h * (float) bsResidual ((double) m - frac); }
     static float tri (double p) { return (float) (p < 0.5 ? 4.0 * p - 1.0 : 3.0 - 4.0 * p); }
@@ -106,12 +127,17 @@ struct Osc
     {
         const double p = phase;
         float y = 0.0f;
-        if (w & WSaw) y += (float) (2.0 * p - 1.0);
-        if (w & WPulse) y += p < pw ? kPul : -kPul;
+        if (w & WSaw) { const double sw = 2.0 * p - 1.0; y += (float) (sw + curv * (sw * sw - 1.0 / 3.0)); }
+        if (w & WPulse) {
+            float pu = p < pw ? kPul : -kPul;
+            if (tiltA > 0.0) { tiltS += (pu - tiltS) * tiltA; pu -= (float) tiltS; }
+            y += pu;
+        }
         if (w & WTri) {
             double tr = tri (p) + 4.0 * dt * blamp2 (p, dt);
             double t2 = p - 0.5; if (t2 < 0) t2 += 1.0;
             tr -= 4.0 * dt * blamp2 (t2, dt);
+            if (triRound > 0.0) tr += 0.5 * triRound * (tr - tr * tr * tr);
             y += (float) tr * kTri;
         }
         buf[n & 7] += y;
@@ -143,29 +169,87 @@ struct Osc
     }
 };
 
-// ------------------------------------------------------------------ the 15-mode filter
-// Four one-pole OTA stages (zero-delay feedback, soft at each stage input), global resonance feedback.
-struct XFilter
+// ------------------------------------------------------------------ the filters
+// Three circuits, one interface. g = tan (pi fc / fs), k = resonance feedback, r = the SEM's damping.
+//  CEM3372: four one-pole OTA stages (zero-delay feedback), soft at the input, the later stages bending a little,
+//           modes by mixing the stage outputs (the Matrix-12's 15 modes).
+//  LADDER:  four transistor stages, each a differential pair (tanh) - the Minimoog's saturation and its bass loss
+//           with emphasis; the same 15-mode pole mixing on its stage outputs.
+//  SEM:     the CA3080 state-variable filter, 12 dB, LP / BP / HP / notch; it never self-oscillates.
+// In all of them the resonance loop limits itself softly (the feedback path saturates) instead of growing cleanly,
+// so a high emphasis stays round and never jumps out above the note. Each voice card's capacitors set its own
+// small spread between the four stages (polystyrene 1 %, polycarbonate 2.5 %, polyester 5 %).
+struct VFilter
 {
-    double s[4] {}, y[5] {}; Adaa sat;
-    void reset() { for (auto& v : s) v = 0; for (auto& v : y) v = 0; sat.reset(); }
-    // G = g / (1 + g), ig = 1 / (1 + g), id = 1 / (1 + k G^4): worked out at the control rate and interpolated
-    inline double process (double x, double G, double ig, double k, double id, const float* c)
+    double s[4] {}, y[5] {}, sv1 = 0, sv2 = 0; Adaa sat;
+    double m[4] { 1, 1, 1, 1 }, b[4] {}, gm[4] { 1, 1, 1, 1 };       // this card's stage spread, transistor offsets and gains
+    double lv = 0.9;                                                  // where the resonance loop starts to limit itself
+    int type = FtCem;
+    void reset() { for (auto& v : s) v = 0; for (auto& v : y) v = 0; sv1 = sv2 = 0; sat.reset(); }
+    static inline double lim (double v, double L) { return L * ftanh (v / L); }
+    static inline double tr (double x) { return ftanh (x * 0.8) * 1.25; }                 // a transistor pair, unity at small signals
+    // G[i] = g m[i] / (1 + g m[i]) for the four stages (worked out at the control rate and interpolated)
+    inline double process (double x, const double* G, double k, const float* c)
     {
-        const double G2 = G * G;
-        const double S = (s[0] * G2 * G + s[1] * G2 + s[2] * G + s[3]) * ig;
-        double u = sat ((x - k * S) * id);                       // OTA input: soft, anti-aliased
-        y[0] = u;
-        double in = u;
-        for (int i = 0; i < 4; ++i) {
-            const double v = ((i ? stageSat (in) : in) - s[i]) * G;     // the later stages bend a little each
-            const double o = v + s[i];
-            s[i] = o + v;
-            y[i + 1] = o; in = o;
+        const double C0 = 1.0 - G[0], C1 = 1.0 - G[1], C2 = 1.0 - G[2], C3 = 1.0 - G[3];
+        const double S = ((s[0] * C0 * G[1] + s[1] * C1) * G[2] + s[2] * C2) * G[3] + s[3] * C3;
+        const double Gp = G[0] * G[1] * G[2] * G[3];
+        const double y4 = Gp * (x - k * S) / (1.0 + k * Gp) + S;           // the linear answer for the last stage
+        if (type == FtLadder) {
+            const double u = x - k * lim (y4, lv);
+            y[0] = u; double in = u;
+            for (int i = 0; i < 4; ++i) {
+                const double v = G[i] * gm[i] * (tr (in + b[i]) - tr (s[i] + b[i]));
+                const double o = s[i] + v; s[i] = o + v; y[i + 1] = o; in = o;
+            }
+        } else {
+            const double u = sat (x - k * lim (y4, lv));                      // OTA input: soft, anti-aliased
+            y[0] = u; double in = u;
+            for (int i = 0; i < 4; ++i) {
+                const double v = ((i ? stageSat (in) : in) - s[i]) * G[i];    // the later stages bend a little each
+                const double o = v + s[i]; s[i] = o + v; y[i + 1] = o; in = o;
+            }
         }
         return c[0] * y[0] + c[1] * y[1] + c[2] * y[2] + c[3] * y[3] + c[4] * y[4];
     }
+    // the SEM: a zero-delay state-variable filter (g = tan, r = damping, d = 1 / (1 + 2 r g + g^2)); the CA3080
+    // integrators limit softly
+    inline double sem (double x, double g, double r, double d, int mode)
+    {
+        const double hp = (x - (2.0 * r + g) * sv1 - sv2) * d;
+        const double a = g * hp, bp = a + sv1; sv1 = lim (bp + a, 2.2);
+        const double q = g * bp, lp = q + sv2; sv2 = lim (lp + q, 3.0);
+        const double bpn = bp * 2.0 * r, notch = x - 2.0 * r * bp, ap = x - 4.0 * r * bp;
+        switch (mode) {
+            case 0: case 1: case 2: case 3: return lp;
+            case 4: case 5: case 6:         return hp;
+            case 9:                          return notch;
+            case 10:                         return ap;
+            case 13:                         return 0.5 * (notch + lp);
+            case 14:                         return 0.5 * (ap + lp);
+            default:                         return bpn;          // BP4, BP2, HP2+LP1, HP3+LP1
+        }
+    }
 };
+
+// ------------------------------------------------------------------ the filter controls, as the circuits respond
+// Emphasis: the knob sets the resonance so that the peak rises evenly; only the top few percent reach
+// self-oscillation (k = 4). (The previous straight line put most of the change into the last third of the knob.)
+inline double emphasisK (double em)
+{
+    static const double t[11] = { 0.0, 0.40, 0.80, 1.18, 1.55, 1.90, 2.24, 2.57, 2.90, 3.28, 4.10 };
+    em = std::clamp (em, 0.0, 1.0) * 10.0;
+    const int i = std::min (9, (int) em); const double f = em - i;
+    return t[i] + (t[i + 1] - t[i]) * f;
+}
+// Contour amount in octaves: a gentle curve, so the low and middle settings move the filter less sharply
+inline double contourOct (double c) { return (c < 0 ? -1.0 : 1.0) * 6.5 * std::pow (std::abs (c), 1.2); }
+// The exponential converter runs out at the top (its bulk resistance): the cutoff bends softly towards a ceiling
+// of 26 kHz instead of rising without limit, whatever the oversampling.
+inline double cutoffCurve (double fc) { const double r = fc / 26000.0, r2 = r * r; return 26000.0 * r / std::sqrt (std::sqrt (1.0 + r2 * r2)); }
+// The resonance fades at the top of the range (the circuit's own limited bandwidth), so high notes and open
+// sweeps do not whistle.
+inline double resoAtCutoff (double fc) { const double r = fc / 15000.0; return 1.0 / (1.0 + r * r); }
 
 // ------------------------------------------------------------------ envelope (CEM3310-like RC curves)
 struct Env
@@ -258,19 +342,24 @@ struct Patch
 // ------------------------------------------------------------------ voice
 struct Voice
 {
-    double fs = 96000;
-    Osc osc[3]; XFilter flt; Env fenv, aenv; Rng rng; Lfo lfo1, lfo2;
+    double fs = 96000; int tick = kTick;
+    Osc osc[3]; VFilter flt; Env fenv, aenv; Rng rng; Lfo lfo1, lfo2;
     int note = -1, zone = -1, index = 0; bool held = false, keyDown = false; uint32_t age = 0;
     double pitch = 60, target = 60; float vel = 1, relVel = 0, polyAT = 0, rnd = 0;
     double transpose = 0, detune = 0, pan = 0, spreadPos = 0;
     // analog: fixed spread per voice, slow drift
-    double offs[3] {}, cutOff = 0, drift[3] {}, driftT[3] {}; int driftCount = 0;
+    double offs[3] {}, cutOff = 0, drift[3] {}, driftT[3] {}, driftA = 0.0006; int driftCount = 0;
     double pinkState[3] {};
+    // this voice's card: the circuit chosen in SETTINGS > HARDWARE, with this card's own component spread
+    int fType = FtCem; double hwDrift = 1.0, kLoss = 1.0, compAmt = 0.35;
     // control-rate state
-    int tickLeft = 0; double dt[3] {}, pwN[3] {}, lvl[3] {}, nz = 0, g = 0.1, gInc = 0, k = 0, kOut = 1, modDepth = 0, lfo1Val = 0;
-    double G = 0.1, GInc = 0, ig = 0.9, igInc = 0, id = 1, idInc = 0;
+    int tickLeft = 0; double dt[3] {}, pwN[3] {}, lvl[3] {}, nz = 0, k = 0, kOut = 1, modDepth = 0, lfo1Val = 0;
+    double gT = 0.1, gS = 0.1, gSInc = 0, Gs[4] { 0.1, 0.1, 0.1, 0.1 }, GsInc[4] {}, semR = 1, semD = 1, semDInc = 0;
+    // the filter's control voltages, smoothed as the circuit does it: knob and modulation (a few ms), the envelope's
+    // start rounded (two RC stages), the whole CV slewed by the exponential converter's input
+    double cutSm = 0, emSm = 0, conSm = 0, envS1 = 0, envS2 = 0, cvSm = 0;
     float gainL = 0, gainR = 0, gLInc = 0, gRInc = 0, lastO3 = 0;
-    double capS = 0;               // voice output coupling capacitor
+    double capS = 0, capA = 0.00025;   // voice output coupling capacitor
     const float* mix = modeMix (0);
 
     void init (uint32_t seed, int i)
@@ -278,6 +367,39 @@ struct Voice
         index = i; rng.s = seed * 2654435761u + 1u;
         for (int o = 0; o < 3; ++o) { offs[o] = rng.next() * 0.035; osc[o].phase = 0.5 + 0.5 * rng.next(); }
         cutOff = rng.next() * 0.04;
+    }
+    // the sample rate (with the oversampling) and the hardware: called when either changes
+    void setup (double rate, int osFactor, const Hardware& h)
+    {
+        fs = rate; tick = std::max (8, 8 * osFactor);
+        capA = 1.0 - std::exp (-2.0 * kPi * 3.8 / fs);
+        driftA = 1.0 - std::exp (-tick / (0.26 * fs));
+        fType = std::clamp (h.filter, 0, kFilterTypes - 1); flt.type = fType;
+        Rng r; r.s = 0x9E3779B9u * (uint32_t) (index + 1) + 977u;           // the same card every time
+        const int fc = std::clamp (h.fcaps, 0, kFilterCaps - 1);
+        const double tol[3] = { 0.01, 0.025, 0.05 }, loss[3] = { 0.004, 0.009, 0.02 };
+        for (int i = 0; i < 4; ++i) flt.m[i] = 1.0 + tol[fc] * r.next();
+        kLoss = 1.0 - loss[fc];                                            // the capacitors' loss softens the peak a little
+        const bool late = h.ladder == LpLate;
+        for (int i = 0; i < 4; ++i) {
+            const bool mid = late && (i == 1 || i == 2);                   // late boards: only the top and bottom pairs matched
+            flt.b[i] = (mid ? 0.06 : 0.006) * r.next();
+            flt.gm[i] = 1.0 + (mid ? 0.03 : 0.004) * r.next();
+        }
+        flt.lv = fType == FtLadder ? 0.75 : 0.9;
+        compAmt = fType == FtLadder ? 0.2 : (fType == FtSem ? 0.0 : 0.35);
+        // the oscillator circuit
+        double curv = 0, round = 0, tiltHz = 0; hwDrift = 1.0;
+        switch (h.vco) {
+            case VcCem3340: round = 0.04; hwDrift = 0.6; break;
+            case VcMoog:    curv = 0.05; round = 0.18; tiltHz = 12.0; hwDrift = 1.7; break;
+            case VcSem:     curv = 0.03; round = 0.12; tiltHz = 25.0; hwDrift = 1.4; break;
+            default: break;
+        }
+        for (int o = 0; o < 3; ++o) {
+            osc[o].curv = curv * (1.0 + 0.2 * r.next()); osc[o].triRound = round;
+            osc[o].tiltA = tiltHz > 0 ? 1.0 - std::exp (-2.0 * kPi * tiltHz * (1.0 + 0.2 * r.next()) / fs) : 0.0;
+        }
     }
     void start (int n, float velocity, bool legato, double lfoPhase1, double lfoPhase2)
     {
@@ -290,10 +412,11 @@ struct Voice
     void release (float rv = 0) { held = false; relVel = rv; fenv.gate (false); aenv.gate (false); }
     bool active() const { return aenv.active(); }
 
-    // the control step: modulation matrix, pitches, filter coefficient, envelopes, pan (every kTick samples)
+    // the control step: modulation matrix, pitches, filter coefficient, envelopes, pan (every tick samples)
     void control (const Patch& p, const Ctl& c, double bendSemi, double spread)
     {
-        const double tsec = kTick / fs;
+        const double tsec = tick / fs;
+        const bool first = tickLeft < 0;
         // per-voice sources
         float S[kNumSrc] {};
         S[SFEnv] = fenv.v; S[SAEnv] = aenv.v; S[SOsc3] = lastO3; S[SNoise] = rng.next(); S[SVel] = vel; S[SRelVel] = relVel;
@@ -320,15 +443,15 @@ struct Voice
         // glide, drift
         if (p.glideOn && p.glide > 0.001) pitch += (target - pitch) * (1.0 - std::exp (-tsec / (p.glide * 0.35)));
         else pitch = target;
-        if ((driftCount -= kTick) <= 0) { driftCount = (int) (fs * 0.05); for (int i = 0; i < 3; ++i) driftT[i] = rng.next() * 0.06; }
-        for (int i = 0; i < 3; ++i) drift[i] += (driftT[i] - drift[i]) * 0.00004 * kTick;
+        if ((driftCount -= tick) <= 0) { driftCount = (int) (fs * 0.05); for (int i = 0; i < 3; ++i) driftT[i] = rng.next() * 0.06; }
+        for (int i = 0; i < 3; ++i) drift[i] += (driftT[i] - drift[i]) * driftA;
         modDepth = std::clamp (c.mw + p.modAmt + D[DModAmt], 0.0, 1.0);
         // pitches
-        const double base = pitch + transpose + detune * 0.01 - 69.0;
+        const double base = pitch + transpose + detune * 0.01 - 69.0, dr = p.drift * hwDrift;
         const double dP[3] = { D[DPitch1], D[DPitch2], D[DPitch3] };
         for (int i = 0; i < 3; ++i) {
             const bool kb = i < 2 || p.osc3Kb;
-            double semi = (kb ? base + bendSemi : 60.0 - 69.0) + p.tune[i] + 12.0 * p.range[i] + p.drift * (offs[i] + drift[i]) + (D[DPitch] + dP[i]) * 24.0;
+            double semi = (kb ? base + bendSemi : 60.0 - 69.0) + p.tune[i] + 12.0 * p.range[i] + dr * (offs[i] + drift[i]) + (D[DPitch] + dP[i]) * 24.0;
             double f = 440.0 * std::exp2 (semi / 12.0);
             if (i == 2 && p.osc3Lo) f *= 1.0 / 128.0;
             dt[i] = std::min (0.45, f / fs);
@@ -336,18 +459,31 @@ struct Voice
         const double dW[3] = { D[DPw1], D[DPw2], D[DPw3] }, dL[3] = { D[DLvl1], D[DLvl2], D[DLvl3] };
         for (int i = 0; i < 3; ++i) { pwN[i] = std::clamp (p.pw[i] + dW[i] * 0.45, 0.03, 0.97); lvl[i] = std::clamp (p.level[i] + dL[i], 0.0, 1.5); }
         nz = std::clamp (p.noise + D[DNoise], 0.0, 1.5);
-        // filter
-        const double fe = fenv.v;
-        double oct = std::log2 (std::max (20.0, p.cutoff) / 261.6) + std::clamp (p.contour + D[DContour], -1.0, 1.5) * 7.0 * fe
-                   + p.keytrack * (pitch - 60.0) / 12.0 + cutOff + p.drift * drift[0] * 0.3 + D[DCutoff] * 5.0;
-        const double fc = std::clamp (261.6 * std::exp2 (oct), 15.0, fs * 0.42);
-        const double gT = std::tan (kPi * fc / fs);
-        const double em = std::clamp (p.emphasis + D[DEmph], 0.0, 1.0);
-        k = em * 4.2;
-        const double GT = gT / (1.0 + gT), igT = 1.0 / (1.0 + gT), GT2 = GT * GT, idT = 1.0 / (1.0 + k * GT2 * GT2);
-        if (tickLeft < 0) { g = gT; G = GT; ig = igT; id = idT; }      // first tick of a note: no sweep in
-        gInc = (gT - g) / kTick; GInc = (GT - G) / kTick; igInc = (igT - ig) / kTick; idInc = (idT - id) / kTick;
-        kOut = 1.0 + em * 0.9;                                          // the bass lost to resonance made up, as on the hardware
+
+        // ---- filter: cutoff, emphasis, contour - each smoothed the way the circuit's control inputs are
+        const double cutT = std::log2 (std::max (20.0, p.cutoff) / 261.6) + D[DCutoff] * 5.0;
+        const double emT = std::clamp (p.emphasis + D[DEmph], 0.0, 1.0);
+        const double conT = contourOct (std::clamp (p.contour + D[DContour], -1.0, 1.5));
+        const double aK = 1.0 - std::exp (-tsec / 0.006), aE = 1.0 - std::exp (-tsec / 0.0004), aCv = 1.0 - std::exp (-tsec / 0.0003);
+        if (first) { cutSm = cutT; emSm = emT; conSm = conT; envS1 = envS2 = fenv.v; }
+        else { cutSm += (cutT - cutSm) * aK; emSm += (emT - emSm) * aK; conSm += (conT - conSm) * aK; }
+        envS1 += (fenv.v - envS1) * aE; envS2 += (envS1 - envS2) * aE;          // a rounded start, not a corner
+        const double oct = cutSm + conSm * envS2 + p.keytrack * (pitch - 60.0) / 12.0 + cutOff + dr * drift[0] * 0.3;
+        if (first) cvSm = oct; else cvSm += (oct - cvSm) * aCv;
+        const double fc = std::clamp (cutoffCurve (261.6 * std::exp2 (cvSm)), 15.0, fs * 0.42);
+        const double kq = emphasisK (emSm) * kLoss * resoAtCutoff (fc);
+        const double gNew = std::tan (kPi * fc / fs);
+        k = fType == FtSem ? 0.0 : kq;
+        kOut = 1.0 + compAmt * kq;                                    // the passband partly made up: the bass drops a little
+        double GT[4];
+        for (int i = 0; i < 4; ++i) { const double gi = gNew * flt.m[i]; GT[i] = gi / (1.0 + gi); }
+        semR = std::max (0.035, 1.0 - kq * 0.25);
+        const double gSem = std::min (gNew * flt.m[0], 3.0), dT = 1.0 / (1.0 + 2.0 * semR * gSem + gSem * gSem);
+        if (first) { gS = gSem; for (int i = 0; i < 4; ++i) Gs[i] = GT[i]; semD = dT; }
+        const double inv = 1.0 / tick;
+        gSInc = (gSem - gS) * inv; semDInc = (dT - semD) * inv;
+        for (int i = 0; i < 4; ++i) GsInc[i] = (GT[i] - Gs[i]) * inv;
+        gT = gNew;
         mix = modeMix (p.mode);
         // amplitude and pan
         const double velGain = 1.0 - p.velocity + p.velocity * vel;
@@ -355,7 +491,7 @@ struct Voice
         const double pn = std::clamp (pan + spread * spreadPos + D[DPan], -1.0, 1.0);
         const double a = (pn + 1.0) * kPi * 0.25;
         const float tl = (float) (std::cos (a) * amp), tr = (float) (std::sin (a) * amp);
-        gLInc = (tl - gainL) / kTick; gRInc = (tr - gainR) / kTick;
+        gLInc = (float) ((tl - gainL) * inv); gRInc = (float) ((tr - gainR) * inv);
     }
 
     // render n samples at the internal rate into L / R (added)
@@ -365,7 +501,7 @@ struct Voice
         const double mm = p.modMix;
         int w3 = p.waves[2]; if (w3 == 0) w3 = WPulse;           // osc 3 with no wave chosen still runs (a square) for modulation
         for (int i = 0; i < n; ++i) {
-            if (tickLeft <= 0) { const bool first = tickLeft < 0; control (p, c, bendSemi, spread); if (first) { gainL += gLInc * kTick; gainR += gRInc * kTick; gLInc = gRInc = 0; } tickLeft = kTick; }
+            if (tickLeft <= 0) { const bool first = tickLeft < 0; control (p, c, bendSemi, spread); if (first) { gainL += gLInc * tick; gainR += gRInc * tick; gLInc = gRInc = 0; } tickLeft = tick; }
             --tickLeft;
             const double white = rng.next();
             // osc 3 first: it is the modulation source
@@ -387,18 +523,27 @@ struct Voice
             // mixer: the summing op-amp drives the filter like the Minimoog mixer - hot levels thicken the sound
             mx = ftanh (mx * 0.62) * 1.45;
             // filter
-            g += gInc; G += GInc; ig += igInc; id += idInc;
+            for (int s = 0; s < 4; ++s) Gs[s] += GsInc[s];
+            gS += gSInc; semD += semDInc;
             double y;
             if (p.filtMod) {
-                const double gg = std::min (g * fexp2 ((float) (modSrc * 3.0)), 6.0), i1 = 1.0 / (1.0 + gg), Gm = gg * i1, Gm2 = Gm * Gm;
-                y = flt.process (mx * kOut, Gm, i1, k, 1.0 / (1.0 + k * Gm2 * Gm2), mix);
-            } else y = flt.process (mx * kOut, G, ig, k, id, mix);
+                const double fm = fexp2 ((float) (modSrc * 3.0));
+                if (fType == FtSem) {
+                    const double gg = std::min (gS * fm, 3.0);
+                    y = flt.sem (mx, gg, semR, 1.0 / (1.0 + 2.0 * semR * gg + gg * gg), p.mode);
+                } else {
+                    double Gm[4];
+                    for (int s = 0; s < 4; ++s) { const double gg = std::min (gT * flt.m[s] * fm, 6.0); Gm[s] = gg / (1.0 + gg); }
+                    y = flt.process (mx * kOut, Gm, k, mix);
+                }
+            } else if (fType == FtSem) y = flt.sem (mx, gS, semR, semD, p.mode);
+            else y = flt.process (mx * kOut, Gs, k, mix);
             // VCA (CA3280-type OTA): a little asymmetry, the 2nd harmonic that gives body
             const double ae = aenv.next(); fenv.next();
             double v = y * ae;
             v = ftanh (v * 0.7 + 0.06 * v * v) / 0.7;
             // voice output coupling cap: blocks the DC the VCA asymmetry makes
-            capS += (v - capS) * 0.00025;
+            capS += (v - capS) * capA;
             v -= capS;
             gainL += gLInc; gainR += gRInc;
             L[i] += (float) v * gainL; R[i] += (float) v * gainR;
@@ -429,16 +574,17 @@ struct Zone
 
 // ------------------------------------------------------------------ analog stages: capacitors, bus, output
 // Capacitor character (subtle on purpose, as in the real thing): the coupling corner, dielectric absorption
-// (a slight smear of the top) and a trace of distortion.
-enum CapType { CapBlackGate = 0, CapPhilips, CapStock, kNumCaps };
-inline const char* capName (int c) { static const char* n[] = { "BLACK GATE", "PHILIPS", "STOCK" }; return n[std::clamp (c, 0, 2)]; }
+// (a slight smear of the top) and a trace of distortion. Black Gate, and the types of the period.
+enum CapType { CapBlackGate = 0, CapElectro70, CapTantalum80, CapFilm, kNumCaps };
+inline const char* capName (int c) { static const char* n[] = { "BLACK GATE", "70s ELECTROLYTIC", "80s TANTALUM", "POLYESTER FILM" }; return n[std::clamp (c, 0, kNumCaps - 1)]; }
 struct Cap
 {
     double hp = 0, da = 0, aHp = 0.0001, aDa = 0.05, daAmt = 0, h2 = 0, h3 = 0;
     void set (double fs, int type)
     {
-        const double corner[3] = { 2.0, 3.5, 6.0 }, daMix[3] = { 0.0, 0.025, 0.05 }, d2[3] = { 0.0, 0.0006, 0.0004 }, d3[3] = { 0.0, 0.0002, 0.0009 };
-        type = std::clamp (type, 0, 2);
+        const double corner[kNumCaps] = { 2.0, 4.0, 5.0, 2.5 }, daMix[kNumCaps] = { 0.0, 0.03, 0.02, 0.008 },
+                     d2[kNumCaps] = { 0.0, 0.0007, 0.0003, 0.0001 }, d3[kNumCaps] = { 0.0, 0.0002, 0.0010, 0.0001 };
+        type = std::clamp (type, 0, kNumCaps - 1);
         aHp = 1.0 - std::exp (-2.0 * kPi * corner[type] / fs);
         aDa = 1.0 - std::exp (-2.0 * kPi * 2500.0 / fs);
         daAmt = daMix[type]; h2 = d2[type]; h3 = d3[type];
@@ -456,34 +602,93 @@ inline double busAmp (double x) { return ftanh (x * 0.45) / 0.45; }
 // output line driver: a little softer still
 inline double lineAmp (double x) { return ftanh (x * 0.35) / 0.35; }
 
+// The stage the VOLUME knob drives (the summing bus) and the stage after MASTER, chosen with a right click on the knob.
+enum StageType { StOpAmp = 0, StTransformer, StTube, StClean, kStageTypes };
+inline const char* stageName (int t) { static const char* n[] = { "OP-AMP", "TRANSFORMER", "TUBE", "CLEAN" }; return n[std::clamp (t, 0, kStageTypes - 1)]; }
+struct Stage
+{
+    int type = StOpAmp; double drive = 0.45, tubeBias = 0.22, tbOff = 0, tbNorm = 1, dc[2] {}, dcA = 0.0003; pv::Transformer xf;
+    // drive: how hard the stage is hit (bus 0.45, output 0.35, as the original op-amps)
+    void prepare (double fs, int t, double drv)
+    {
+        type = std::clamp (t, 0, kStageTypes - 1); drive = drv;
+        dcA = 1.0 - std::exp (-2.0 * kPi * 4.0 / fs);
+        dc[0] = dc[1] = 0;
+        xf.fs = (float) fs; xf.set (0, 80.0f, (float) (0.6 * drv)); xf.clear();
+        const double d = 1.4 * drv; tbOff = std::tanh (d * tubeBias); tbNorm = 1.0 / (d * (1.0 - tbOff * tbOff));
+    }
+    inline double process (int c, double x)
+    {
+        switch (type) {
+            case StOpAmp:       return ftanh (x * drive) / drive;
+            case StTransformer: return xf.process (c, (float) x);
+            case StTube: {      // a triode: asymmetric (2nd harmonic), soft, the bias shift taken out by its coupling cap
+                const double d = 1.4 * drive;
+                const double y = (std::tanh (d * (x + tubeBias)) - tbOff) * tbNorm;
+                dc[c] += (y - dc[c]) * dcA; return y - dc[c];
+            }
+            default:            return x;
+        }
+    }
+};
+
 // ------------------------------------------------------------------ effects (run at the host rate)
+// Bucket-brigade delay (MN3009 class, 256 stages): the input filter, the BBD's soft saturation, the highs it loses
+// as its clock slows down (longer delays), the output filter, and its hiss if wanted.
+struct Bbd
+{
+    pv::Line line; pv::Biquad pre, post; double fs = 48000, lp = 0; uint32_t seed = 1u;
+    void prepare (double r, double maxMs, uint32_t sd) { fs = r; line.init ((int) (fs * maxMs * 0.001) + 16); seed = sd; setBandwidth (9000.0); lp = 0; }
+    void setBandwidth (double hz) { pre.lowpass ((float) fs, (float) std::min (hz, 0.45 * fs), 0.707f); post.lowpass ((float) fs, (float) std::min (hz, 0.45 * fs), 0.707f); }
+    void clear() { line.clear(); pre.reset(); post.reset(); lp = 0; }
+    inline float noise() { seed = seed * 1664525u + 1013904223u; return (float) (seed >> 8) / 8388608.0f - 1.0f; }
+    // write x, read at 'ms'; returns the BBD output
+    inline float process (float x, double ms, float hiss)
+    {
+        const float in = pre.process (x);
+        line.push ((float) (ftanh (in * 0.8) / 0.8));
+        const double dS = std::max (2.0, ms * 0.001 * fs);
+        float w = line.readC ((float) dS);
+        // the clock: 256 stages over the delay time; the hold between clock pulses takes off the top
+        const double fClk = 128.0 / std::max (0.0003, ms * 0.001), fLp = std::min (0.4 * fs, 0.35 * fClk);
+        lp += (w - lp) * (1.0 - std::exp (-2.0 * kPi * fLp / fs)); w = (float) lp;
+        if (hiss > 0.0f) w += hiss * noise();
+        return post.process (w);
+    }
+};
+// Chorus (Juno-60 style: two BBDs, left and right swept 180 degrees apart by one triangle) and BBD flanger
 struct ChorusFlanger
 {
-    pv::Line l[2]; double fs = 48000, ph = 0; float fbL = 0, fbR = 0, dSm[2] {};
-    void prepare (double r) { fs = r; for (auto& x : l) x.init ((int) (fs * 0.06) + 8); ph = 0; fbL = fbR = 0; dSm[0] = dSm[1] = 0; }
-    void clear() { for (auto& x : l) x.clear(); fbL = fbR = 0; }
+    Bbd bbd[2]; double fs = 48000, ph = 0, lfoS[2] {}; float fbL = 0, fbR = 0, dSm[2] {}; double bw = -1;
+    void prepare (double r) { fs = r; bbd[0].prepare (fs, 60.0, 11u); bbd[1].prepare (fs, 60.0, 23u); ph = 0; fbL = fbR = 0; dSm[0] = dSm[1] = 0; lfoS[0] = lfoS[1] = 0; bw = -1; }
+    void clear() { for (auto& b : bbd) b.clear(); fbL = fbR = 0; }
     // type 0 chorus (rate Hz, depth 0..1, delay ms, mix), type 1 flanger (rate, depth, manual ms, feedback -1..1, mix)
-    void process (float* L, float* R, int n, int type, double rate, double depth, double dms, double fb, double mixv)
+    // bandwidth: the BBD filters (Hz); hiss: 0 = none
+    void process (float* L, float* R, int n, int type, double rate, double depth, double dms, double fb, double mixv, double bandwidth, float hiss)
     {
-        const double inc = rate / fs;
+        if (bandwidth != bw) { bw = bandwidth; for (auto& b : bbd) b.setBandwidth (bw); }
+        const double inc = rate / fs, aL = 1.0 - std::exp (-2.0 * kPi * std::max (2.0, 8.0 * rate) / fs);
+        auto tri = [] (double p) { p -= std::floor (p); return p < 0.5 ? 4.0 * p - 1.0 : 3.0 - 4.0 * p; };
         for (int i = 0; i < n; ++i) {
             ph += inc; if (ph >= 1.0) ph -= 1.0;
-            auto tri = [] (double p) { p -= std::floor (p); return p < 0.5 ? 4.0 * p - 1.0 : 3.0 - 4.0 * p; };
+            // the triangle as the BBD clock oscillator follows it: corners a little round
+            const double t0 = tri (ph), t1 = type == 0 ? tri (ph + 0.5) : tri (ph + 0.25);
+            lfoS[0] += (t0 - lfoS[0]) * aL; lfoS[1] += (t1 - lfoS[1]) * aL;
             double d[2];
-            if (type == 0) {                                         // two taps a half cycle apart: wide, no pitch wobble in the middle
+            if (type == 0) {
                 const double sweep = 6.0 * depth;
-                d[0] = dms + sweep * (0.5 + 0.5 * tri (ph)); d[1] = dms + sweep * (0.5 + 0.5 * tri (ph + 0.5));
+                d[0] = dms + sweep * (0.5 + 0.5 * lfoS[0]); d[1] = dms + sweep * (0.5 + 0.5 * lfoS[1]);
             } else {
-                d[0] = dms * (1.0 + 0.95 * depth * tri (ph)); d[1] = dms * (1.0 + 0.95 * depth * tri (ph + 0.25));
+                d[0] = dms * (1.0 + 0.95 * depth * lfoS[0]); d[1] = dms * (1.0 + 0.95 * depth * lfoS[1]);
             }
             const float xL = L[i], xR = R[i];
             float w[2];
-            for (int c = 0; c < 2; ++c) {
-                dSm[c] += (float) ((std::max (0.05, d[c]) * 0.001 * fs - dSm[c]) * 0.01);
-                w[c] = l[c].readC (std::max (2.0f, dSm[c]));
+            for (int c = 0; c < 2; ++c) dSm[c] += (float) ((std::max (0.05, d[c]) - dSm[c]) * 0.01);
+            if (type == 0) { w[0] = bbd[0].process (xL, dSm[0], hiss); w[1] = bbd[1].process (xR, dSm[1], hiss); }
+            else {
+                w[0] = bbd[0].process (xL + (float) fb * fbL, dSm[0], hiss); w[1] = bbd[1].process (xR + (float) fb * fbR, dSm[1], hiss);
+                fbL = w[0]; fbR = w[1];
             }
-            if (type == 0) { l[0].push (xL); l[1].push (xR); }
-            else { l[0].push (xL + (float) fb * fbL); l[1].push (xR + (float) fb * fbR); fbL = w[0]; fbR = w[1]; }
             const float m = (float) mixv, norm = 1.0f / (1.0f + 0.5f * m);
             L[i] = (xL + m * w[0]) * norm; R[i] = (xR + m * w[1]) * norm;
         }
@@ -509,32 +714,44 @@ struct Delay
         }
     }
 };
-// Reverb: Flexiverb's hall tank (a Lexicon-style ring of four modulated sections with early reflections)
+// Reverb: the PlateVerb engine itself, one algorithm at a time (plate, room, chamber, hall, 480), with PlateVerb's
+// input tone, diffusion, modulation and surfaces. The dry signal passes untouched; MIX adds the reverb.
+enum RevType { RvPlate = 0, RvRoom, RvChamber, RvHall, Rv480, kRevTypes };
+inline const char* revName (int t) { static const char* n[] = { "PLATE", "ROOM", "CHAMBER", "HALL", "480" }; return n[std::clamp (t, 0, kRevTypes - 1)]; }
 struct Reverb
 {
-    pv::TankAlgo tank; pv::Line pre[2]; pv::OnePole hpL, hpR; double fs = 48000; pv::MaterialEffect me;
-    float lastDecay = -1, lastSize = -1, lastDamp = -1;
-    void prepare (double r)
+    std::unique_ptr<pv::Engine> eng; pv::Params prm; std::vector<float> wl, wr;
+    void prepare (double r, int maxBlock)
     {
-        fs = r; tank.fs = (float) fs; tank.init (pv::Hall, (float) fs);
-        for (auto& p : pre) p.init ((int) (fs * 0.25) + 8);
-        hpL.setCut ((float) fs, 160.0f); hpR.setCut ((float) fs, 160.0f); hpL.reset(); hpR.reset();
-        lastDecay = -1; tank.clear();
+        if (! eng) eng = std::make_unique<pv::Engine>();
+        eng->prepare (r);
+        wl.assign ((size_t) std::max (maxBlock, 512) + 16, 0.0f); wr = wl;
+        prm.hw.on = false; prm.rvMix = 1.0f; prm.delayOn = false; prm.trOn = false; prm.config = pv::CfgSingle; prm.oversampling = 1;
+        for (auto& sl : prm.slot) sl.on = false;
+        prm.slot[pv::Hall].on = true;
+        // settle the engine's own smoothing (its mix starts dry), so the first notes already hear the reverb
+        std::fill (wl.begin(), wl.end(), 0.0f); std::fill (wr.begin(), wr.end(), 0.0f);
+        for (int i = 0; i < 24; ++i) eng->process (wl.data(), wr.data(), 256, prm);
     }
-    void process (float* L, float* R, int n, double decay, double size, double preMs, double dampHz, double mixv)
+    void process (float* L, float* R, int n, int type, double decay, double size, double preMs, double dampHz, double mixv)
     {
-        if ((float) decay != lastDecay || (float) size != lastSize || (float) dampHz != lastDamp) {
-            lastDecay = (float) decay; lastSize = (float) size; lastDamp = (float) dampHz;
-            tank.update ((float) decay, (float) dampHz, (float) size, 1.25f, 0.6f, 22.0f, 0.86f, me, 1.0f);
-        }
-        const float pd = (float) std::max (1.0, preMs * 0.001 * fs), m = (float) mixv;
-        for (int i = 0; i < n; ++i) {
-            pre[0].push (L[i]); pre[1].push (R[i]);
-            float iL = pre[0].read (pd), iR = pre[1].read (pd);
-            iL -= hpL.lp (iL); iR -= hpR.lp (iR);
-            float oL, oR; tank.process (iL * 0.6f, iR * 0.6f, 1.0f, 1.0f, oL, oR);
-            L[i] += m * oL; R[i] += m * oR;
-        }
+        if (! eng || n <= 0) return;
+        if ((int) wl.size() < n) { wl.resize ((size_t) n); wr.resize ((size_t) n); }
+        static const int slotOf[kRevTypes] = { pv::Plate, pv::Room, pv::Chamber, pv::Hall, pv::Lex480 };
+        static const float lowM[kRevTypes] = { 1.0f, 1.0f, 1.1f, 1.25f, 1.2f }, highM[kRevTypes] = { 0.85f, 0.8f, 0.75f, 0.6f, 0.7f };
+        const int sl = slotOf[std::clamp (type, 0, kRevTypes - 1)];
+        for (int i = 0; i < pv::kNumSlots; ++i) prm.slot[i].on = i == sl;
+        auto& s = prm.slot[sl];
+        s.level = 1.0f; s.decaySec = (float) decay; s.size = (float) std::clamp (size, 0.5, 1.5); s.predelayMs = (float) preMs;
+        s.damping = (float) std::clamp (std::log (std::clamp (dampHz, 1000.0, 20000.0) / 20000.0) / std::log (0.05), 0.0, 1.0);
+        s.lowMult = lowM[type]; s.highMult = highM[type]; s.buildMs = type == RvPlate ? 12.0f : 18.0f;
+        s.early = 0.7f; s.tone = 0.75f; s.mod = 0.45f; s.diffusion = 0.8f; s.dirt = 20.0f; s.inWidth = 1.0f;
+        std::copy (L, L + n, wl.data()); std::copy (R, R + n, wr.data());
+        eng->process (wl.data(), wr.data(), n, prm);
+        // each algorithm trimmed to the same wet level, so MIX means the same whichever type is chosen
+        static const float trim[kRevTypes] = { 0.923f, 0.462f, 0.501f, 0.832f, 0.507f };
+        const float m = (float) mixv * trim[std::clamp (type, 0, kRevTypes - 1)];
+        for (int i = 0; i < n; ++i) { L[i] += m * wl[(size_t) i]; R[i] += m * wr[(size_t) i]; }
     }
 };
 

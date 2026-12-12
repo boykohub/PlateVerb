@@ -16,7 +16,8 @@ using namespace juce;
     X(oscmod) X(filtmod) X(vel) X(vol) X(bend) X(drift) X(modwave) X(modspeed) X(lfo2wave) X(lfo2speed) X(cca) X(ccb) \
     X(fxmodon) X(fxmodtype) X(chrate) X(chdepth) X(chdelay) X(chmix) X(flrate) X(fldepth) X(flmanual) X(flfb) X(flmix) \
     X(dlon) X(dlsync) X(dlping) X(dltime) X(dldiv) X(dlfb) X(dltone) X(dlmix) X(rvon) X(rvdecay) X(rvsize) X(rvpre) X(rvdamp) X(rvmix) \
-    X(spread) X(caps) X(master) X(arpon) X(arphold) X(arpmode) X(arpoct) X(arprate) X(arpgate) X(arpswing)
+    X(spread) X(caps) X(master) X(arpon) X(arphold) X(arpmode) X(arpoct) X(arprate) X(arpgate) X(arpswing) \
+    X(osq) X(hwfilt) X(hwfcap) X(hwpairs) X(hwvco) X(volstage) X(mststage) X(bbdnoise) X(bbdbw) X(rvtype)
 enum PIdx {
 #define X(n) P_##n,
     OB_PARAMS
@@ -132,6 +133,20 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
     StringArray caps; for (int c = 0; c < obm::kNumCaps; ++c) caps.add (obm::capName (c));
     chc ("caps", "Capacitors", caps, 0);
     flt ("master", "Master Volume", NormalisableRange<float> (-24.f, 6.f), 0.f, [] (float v) { return String (v, 1) + " dB"; });
+    // hardware (SETTINGS > HARDWARE): kept when presets load, like the capacitors and master
+    chc ("osq", "Oversampling", { "2X", "4X", "8X" }, 0);
+    StringArray hf, hc, hp, hv, stg, rt;
+    for (int t = 0; t < obm::kFilterTypes; ++t) hf.add (obm::filterTypeName (t));
+    for (int t = 0; t < obm::kFilterCaps; ++t) hc.add (obm::filterCapsName (t));
+    for (int t = 0; t < obm::kLadderPairs; ++t) hp.add (obm::ladderPairsName (t));
+    for (int t = 0; t < obm::kVcoTypes; ++t) hv.add (obm::vcoTypeName (t));
+    for (int t = 0; t < obm::kStageTypes; ++t) stg.add (obm::stageName (t));
+    for (int t = 0; t < obm::kRevTypes; ++t) rt.add (obm::revName (t));
+    chc ("hwfilt", "Filter Circuit", hf, 0); chc ("hwfcap", "Filter Capacitors", hc, 0);
+    chc ("hwpairs", "Ladder Transistors", hp, 0); chc ("hwvco", "Oscillator Circuit", hv, 0);
+    chc ("volstage", "Volume Stage", stg, obm::StOpAmp); chc ("mststage", "Master Stage", stg, obm::StClean);
+    chc ("bbdnoise", "BBD Hiss", { "OFF", "ON" }, 0); chc ("bbdbw", "BBD Filters", { "VINTAGE 8 kHz", "WIDE 12 kHz" }, 0);
+    chc ("rvtype", "Reverb Type", rt, obm::RvHall);
     // arpeggiator
     bln ("arpon", "Arp On", false); bln ("arphold", "Arp Hold", false);
     StringArray am; for (int m = 0; m < obm::kArpModes; ++m) am.add (obm::arpModeName (m));
@@ -177,7 +192,7 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
 #include "OBPresets.h"
 
 //==============================================================================
-class OBProcessor : public AudioProcessor
+class OBProcessor : public AudioProcessor, private AsyncUpdater
 {
 public:
     OBProcessor() : AudioProcessor (BusesProperties().withOutput ("Output", AudioChannelSet::stereo(), true)),
@@ -215,18 +230,44 @@ public:
     void prepareToPlay (double sr, int block) override
     {
         fsHost = sr;
-        os = std::make_unique<dsp::Oversampling<float>> (2, 1, dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true);
-        os->initProcessing ((size_t) block);
-        for (auto& v : voices) { v.fs = sr * 2.0; v.flt.reset(); v.fenv.kill(); v.aenv.kill(); v.note = -1; v.zone = -1; v.capS = 0; }
-        setLatencySamples ((int) std::round (os->getLatencyInSamples()));
+        for (int i = 0; i < 3; ++i) {
+            osArr[i] = std::make_unique<dsp::Oversampling<float>> (2, (size_t) (i + 1), dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true);
+            osArr[i]->initProcessing ((size_t) block);
+        }
+        for (auto& v : voices) { v.flt.reset(); v.fenv.kill(); v.aenv.kill(); v.note = -1; v.zone = -1; v.capS = 0; }
+        osIdx = -1; hwKey = -1; volSt = mstSt = -1;
+        applyOversampling (jlimit (0, 2, (int) G (P_osq)));
+        setLatencySamples (pendingLatency.load());
         masterSm.reset (sr, 0.05);
-        chorus.prepare (sr); delay.prepare (sr); reverb.prepare (sr);
+        chorus.prepare (sr); delay.prepare (sr); reverb.prepare (sr, block);
         for (int c = 0; c < 2; ++c) { busCap[c].reset(); outCap[c].reset(); }
         capType = -1;
         tmpL.assign ((size_t) block + 16, 0.0f); tmpR.assign ((size_t) block + 16, 0.0f);
         arpHeld.clear(); arpPhys = 0; arpPlaying.clear(); arpWasOn = false;
     }
     void releaseResources() override {}
+
+    // the oversampling (2x / 4x / 8x): the voices, the bus and its capacitors run at the higher rate
+    void applyOversampling (int idx)
+    {
+        osIdx = idx; osF = 1 << (idx + 1); os = osArr[idx].get(); os->reset();
+        hwKey = -1; applyHardware();
+        for (auto& v : voices) { v.flt.reset(); v.capS = 0; v.tickLeft = -1; }
+        capType = -1; volSt = -1;
+        pendingLatency.store ((int) std::round (os->getLatencyInSamples()));
+        triggerAsyncUpdate();
+    }
+    void handleAsyncUpdate() override { setLatencySamples (pendingLatency.load()); }
+    // SETTINGS > HARDWARE: every voice card rebuilt with the chosen circuit
+    void applyHardware()
+    {
+        obm::Hardware h; h.filter = (int) G (P_hwfilt); h.fcaps = (int) G (P_hwfcap); h.ladder = (int) G (P_hwpairs); h.vco = (int) G (P_hwvco);
+        const int key = h.filter + 4 * h.fcaps + 16 * h.ladder + 64 * h.vco;
+        if (key == hwKey) return;
+        const bool typeChanged = hwKey < 0 || (hwKey & 3) != h.filter;
+        hwKey = key;
+        for (auto& v : voices) { v.setup (fsHost * osF, osF, h); if (typeChanged) v.flt.reset(); }
+    }
 
     void processBlock (AudioBuffer<float>& buf, MidiBuffer& midi) override
     {
@@ -246,6 +287,13 @@ public:
         const double spb = fsHost * 60.0 / bpm;                       // samples per beat
         if (ppq < 0) ppq = freePpq;
         freePpq = ppq + n / spb;
+
+        { const int oi = jlimit (0, 2, (int) G (P_osq)); if (oi != osIdx) applyOversampling (oi); }
+        applyHardware();
+        const int vs = (int) G (P_volstage), ms = (int) G (P_mststage);
+        if (vs != volSt) { volSt = vs; busStage.prepare (fsHost * osF, vs, 0.45); }
+        if (ms != mstSt) { mstSt = ms; outStage.prepare (fsHost, ms, 0.35); }
+        keyState.processNextMidiBuffer (midi, 0, n, true);           // the on-screen keyboard
 
         dsp::AudioBlock<float> block (buf);
         auto up = os->processSamplesUp (block);
@@ -272,11 +320,11 @@ public:
         while (it != midi.end()) { renderTo (n); const auto m = (*it).getMessage(); if (arpOn && (m.isNoteOn() || m.isNoteOff())) arpInput (m, ppq + n / spb); else handle (m); ++it; }
         renderTo (n);
 
-        // the summing bus and its coupling caps, at 2x
+        // the summing bus (the stage VOLUME drives) and its coupling caps, at the oversampled rate
         const int n2 = (int) up.getNumSamples();
         for (int i = 0; i < n2; ++i) {
-            L2[i] = (float) busCap[0].process (obm::busAmp (L2[i] * 0.7));
-            R2[i] = (float) busCap[1].process (obm::busAmp (R2[i] * 0.7));
+            L2[i] = (float) busCap[0].process (busStage.process (0, L2[i] * 0.7));
+            R2[i] = (float) busCap[1].process (busStage.process (1, R2[i] * 0.7));
         }
         os->processSamplesDown (block);
 
@@ -284,22 +332,25 @@ public:
         float* L = buf.getWritePointer (0); float* R = buf.getWritePointer (1);
         const double fxMod[3] = { globalMod (obm::DChorus), globalMod (obm::DDelay), globalMod (obm::DReverb) };
         auto mixOf = [] (float pct, double mod) { return jlimit (0.0, 1.0, pct * 0.01 + mod); };
+        const double bbdBw = G (P_bbdbw) > 0.5f ? 12000.0 : 8000.0; const float bbdHiss = G (P_bbdnoise) > 0.5f ? 1.0e-4f : 0.0f;
         if (g[P_fxmodon]->load() > 0.5f) {
             if ((int) g[P_fxmodtype]->load() == 0)
-                chorus.process (L, R, n, 0, g[P_chrate]->load(), g[P_chdepth]->load() * 0.01, g[P_chdelay]->load(), 0.0, mixOf (g[P_chmix]->load(), fxMod[0]));
+                chorus.process (L, R, n, 0, g[P_chrate]->load(), g[P_chdepth]->load() * 0.01, g[P_chdelay]->load(), 0.0, mixOf (g[P_chmix]->load(), fxMod[0]), bbdBw, bbdHiss);
             else
-                chorus.process (L, R, n, 1, g[P_flrate]->load(), g[P_fldepth]->load() * 0.01, g[P_flmanual]->load(), g[P_flfb]->load() * 0.01, mixOf (g[P_flmix]->load(), fxMod[0]));
+                chorus.process (L, R, n, 1, g[P_flrate]->load(), g[P_fldepth]->load() * 0.01, g[P_flmanual]->load(), g[P_flfb]->load() * 0.01, mixOf (g[P_flmix]->load(), fxMod[0]), bbdBw, bbdHiss);
         }
         if (g[P_dlon]->load() > 0.5f) {
             const double ms = g[P_dlsync]->load() > 0.5f ? delayDivBeats ((int) g[P_dldiv]->load()) * 60000.0 / bpm : g[P_dltime]->load();
             delay.process (L, R, n, ms, g[P_dlfb]->load() * 0.01, g[P_dltone]->load(), g[P_dlping]->load() > 0.5f, mixOf (g[P_dlmix]->load(), fxMod[1]));
         }
         if (g[P_rvon]->load() > 0.5f)
-            reverb.process (L, R, n, g[P_rvdecay]->load(), g[P_rvsize]->load() * 0.01, g[P_rvpre]->load(), g[P_rvdamp]->load(), mixOf (g[P_rvmix]->load(), fxMod[2]));
+            reverb.process (L, R, n, (int) G (P_rvtype), g[P_rvdecay]->load(), g[P_rvsize]->load() * 0.01, g[P_rvpre]->load(), g[P_rvdamp]->load(), mixOf (g[P_rvmix]->load(), fxMod[2]));
         // output stage: line driver and its coupling caps
         for (int i = 0; i < n; ++i) { L[i] = (float) outCap[0].process (obm::lineAmp (L[i])); R[i] = (float) outCap[1].process (obm::lineAmp (R[i])); }
         masterSm.setTargetValue (Decibels::decibelsToGain (g[P_master]->load()));
         masterSm.applyGain (buf, n);
+        if (mstSt != obm::StClean)                                      // the stage after MASTER (right click on MASTER)
+            for (int i = 0; i < n; ++i) { L[i] = (float) outStage.process (0, L[i]); R[i] = (float) outStage.process (1, R[i]); }
         for (int v = 0; v < obm::kVoices; ++v) activity[v].store (voices[v].active() ? (float) voices[v].aenv.v : 0.0f);
         // the global LFO phases new notes start from (so that the voices' LFOs run together)
         lfoPh[0] += patch.modSpeed * n / fsHost; lfoPh[0] -= std::floor (lfoPh[0]);
@@ -314,28 +365,75 @@ public:
         }
     }
 
-    // presets change the sound only: zones, voices, capacitors and master stay as you set them
-    void loadPreset (int i)
+    // presets change the sound only: zones, voices, the hardware (capacitors, circuits, stages, oversampling) and
+    // master stay as you set them
+    static bool isSetting (const String& id)
     {
-        const auto& all = obpresets::list();
-        if (i < 0 || i >= (int) all.size()) return;
+        static const StringArray hw { "caps", "master", "osq", "hwfilt", "hwfcap", "hwpairs", "hwvco", "volstage", "mststage", "bbdnoise", "bbdbw" };
+        return id.startsWithChar ('z') || (id.startsWithChar ('v') && id != "vel" && id != "vol" && id != "volstage") || hw.contains (id);
+    }
+    void applyValues (const String& values, const String& name)
+    {
         std::map<String, float> v;
-        for (auto& tok : StringArray::fromTokens (all[(size_t) i].values, " ", "")) {
+        for (auto& tok : StringArray::fromTokens (values, " ", "")) {
             const int eq = tok.indexOfChar ('='); if (eq <= 0) continue;
             v[tok.substring (0, eq)] = tok.substring (eq + 1).getFloatValue();
         }
         for (auto* p : getParameters())
             if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
                 const String id = rp->getParameterID();
-                if (id.startsWithChar ('z') || (id.startsWithChar ('v') && id != "vel" && id != "vol") || id == "caps" || id == "master") continue;
+                if (isSetting (id)) continue;
                 auto f = v.find (id);
                 const float norm = f != v.end() ? rp->convertTo0to1 (f->second) : rp->getDefaultValue();
                 rp->beginChangeGesture(); rp->setValueNotifyingHost (norm); rp->endChangeGesture();
             }
-        presetName = all[(size_t) i].name;
+        presetName = name;
     }
+    void loadPreset (int i)
+    {
+        const auto& all = obpresets::list();
+        if (i < 0 || i >= (int) all.size()) return;
+        applyValues (all[(size_t) i].values, all[(size_t) i].name);
+    }
+    // user presets: one text file each in Documents/BD Plugins/OBM-8/Presets
+    static File userDir() { return File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("OBM-8").getChildFile ("Presets"); }
+    static StringArray userPresets()
+    {
+        StringArray r;
+        for (auto& f : userDir().findChildFiles (File::findFiles, false, "*.obm8")) r.add (f.getFileNameWithoutExtension());
+        r.sortNatural(); return r;
+    }
+    String currentValues() const
+    {
+        String out;
+        for (auto* p : const_cast<OBProcessor*> (this)->getParameters())
+            if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
+                const String id = rp->getParameterID();
+                if (isSetting (id)) continue;
+                const float val = rp->convertFrom0to1 (rp->getValue());
+                if (std::abs (rp->getValue() - rp->getDefaultValue()) < 1.0e-6f) continue;
+                out << id << "=" << String (val, 4) << " ";
+            }
+        return out.trim();
+    }
+    bool saveUserPreset (const String& rawName)
+    {
+        const String name = File::createLegalFileName (rawName.trim());
+        if (name.isEmpty()) return false;
+        userDir().createDirectory();
+        const bool ok = userDir().getChildFile (name + ".obm8").replaceWithText (currentValues());
+        if (ok) presetName = name;
+        return ok;
+    }
+    void loadUserPreset (const String& name)
+    {
+        const File f = userDir().getChildFile (name + ".obm8");
+        if (f.existsAsFile()) applyValues (f.loadFileAsString(), name);
+    }
+    bool deleteUserPreset (const String& name) { return userDir().getChildFile (name + ".obm8").deleteFile(); }
 
     AudioProcessorValueTreeState apvts;
+    MidiKeyboardState keyState;
     std::atomic<float> activity[obm::kVoices] {};
     String presetName;
     int voiceCount (int z) const { int c = 0; for (int v = 0; v < obm::kVoices; ++v) if ((int) vpp[v][0]->load() == z) ++c; return c; }
@@ -379,7 +477,7 @@ private:
         }
         spread = G (P_spread) * 0.01;
         const int ct = (int) G (P_caps);
-        if (ct != capType) { capType = ct; for (int c = 0; c < 2; ++c) { busCap[c].set (fsHost * 2.0, ct); outCap[c].set (fsHost, ct); } }
+        if (ct != capType) { capType = ct; for (int c = 0; c < 2; ++c) { busCap[c].set (fsHost * osF, ct); outCap[c].set (fsHost, ct); } }
         for (int z = 0; z < obm::kZones; ++z) {
             auto& zn = zones[z];
             const bool on = zp[z][0]->load() > 0.5f;
@@ -419,7 +517,7 @@ private:
 
     void renderTo (int s)
     {
-        const int from = renderPos * 2, to = s * 2;
+        const int from = renderPos * osF, to = s * osF;
         if (to <= from) return;
         for (int v = 0; v < obm::kVoices; ++v) {
             auto& vc = voices[v];
@@ -600,7 +698,9 @@ private:
     double spread = 0, fsHost = 48000, freePpq = 0, curBpm = 120, lfoPh[2] {};
     uint32_t ageCounter = 0;
     float* L2 = nullptr; float* R2 = nullptr;
-    std::unique_ptr<dsp::Oversampling<float>> os;
+    std::unique_ptr<dsp::Oversampling<float>> osArr[3]; dsp::Oversampling<float>* os = nullptr;
+    int osIdx = -1, osF = 2, hwKey = -1, volSt = -1, mstSt = -1; std::atomic<int> pendingLatency { 0 };
+    obm::Stage busStage, outStage;
     SmoothedValue<float, ValueSmoothingTypes::Multiplicative> masterSm { 1.0f };
     obm::Cap busCap[2], outCap[2];
     obm::ChorusFlanger chorus; obm::Delay delay; obm::Reverb reverb;

@@ -5,36 +5,7 @@
 #include "FlexFonts.h"
 #include <map>
 
-//==============================================================================
-// the look: every colour and the text size, editable in SETTINGS, saved for every OBM-8
-struct Look
-{
-    Colour panel { 0xff1e2124 }, section { 0xff2a2e33 }, knob { 0xff3a3d42 }, pointer { 0xffece6d6 }, numbers { 0xffd8d2c4 },
-           text { 0xffece6d6 }, dim { 0xff9aa1a6 }, lit { 0xffffb43c }, accent { 0xff6fa0d8 };
-    float textScale = 1.0f;
-    struct Item { const char* name; Colour Look::* c; };
-    static const std::vector<Item>& items()
-    {
-        static const std::vector<Item> v { { "Panel", &Look::panel }, { "Sections", &Look::section }, { "Knobs", &Look::knob }, { "Knob pointers", &Look::pointer },
-                                           { "Numbers around knobs", &Look::numbers }, { "Text", &Look::text }, { "Small text", &Look::dim },
-                                           { "Lit buttons", &Look::lit }, { "Voice lights", &Look::accent } };
-        return v;
-    }
-    static File file() { auto d = File::getSpecialLocation (File::userDocumentsDirectory).getChildFile ("BD Plugins").getChildFile ("OBM-8"); d.createDirectory(); return d.getChildFile ("Look.xml"); }
-    void save() const
-    {
-        XmlElement x ("OBM8Look"); x.setAttribute ("textScale", textScale);
-        for (auto& it : items()) x.setAttribute (String (it.name).removeCharacters (" "), (this->*it.c).toString());
-        x.writeTo (file());
-    }
-    void load()
-    {
-        auto x = XmlDocument::parse (file()); if (x == nullptr) return;
-        textScale = (float) x->getDoubleAttribute ("textScale", 1.0);
-        for (auto& it : items()) { const auto k = String (it.name).removeCharacters (" "); if (x->hasAttribute (k)) this->*it.c = Colour::fromString (x->getStringAttribute (k)); }
-    }
-    static Look& get() { static Look l; static bool once = [] { l.load(); return true; } (); (void) once; return l; }
-};
+#include "OBTheme.h"
 
 static Font uiFont (float h, int weight)        // 0 regular, 1 semibold, 2 bold
 {
@@ -57,7 +28,7 @@ public:
         setMouseDragSensitivity (260); setVelocityBasedMode (false);
         setPopupDisplayEnabled (true, false, nullptr);
     }
-    String name; std::vector<Mark> marks; float forceD = 0; const float* led = nullptr;   // led: voice playing
+    String name, tag; std::vector<Mark> marks; float forceD = 0; const float* led = nullptr;   // led: voice playing; tag: under the knob
     static float labelH() { return 11.5f * Look::get().textScale + 5.0f; }
     // single-knob geometry from Flexiverb's channel strip: numbers close around the knob, growing with it
     struct Geom { Point<float> c; float d, np, rad; };
@@ -95,18 +66,12 @@ public:
             g.setColour (L.numbers);
             g.drawText (m.text, Rectangle<float> (60, q.np * L.textScale + 2).withCentre (q.c.getPointOnCircumference (q.rad, a)), Justification::centred, false);
         }
-        // the knob: flat, gripped skirt, body, pointer
-        auto k = Rectangle<float> (q.d, q.d).withCentre (q.c);
-        g.setColour (Colours::black.withAlpha (0.25f)); g.fillEllipse (k.translated (0.6f, 1.0f));
-        g.setColour (L.knob.brighter (0.12f)); g.fillEllipse (k);
-        g.setColour (Colours::black.withAlpha (0.12f));
-        for (int i = 0; i < 36; ++i) { const float a = i * MathConstants<float>::twoPi / 36.0f; g.drawLine (Line<float> (q.c.getPointOnCircumference (q.d * 0.43f, a), q.c.getPointOnCircumference (q.d * 0.5f, a)), 0.6f); }
-        k = k.reduced (q.d * 0.1f);
-        g.setColour (L.knob); g.fillEllipse (k);
-        g.setColour (Colours::black.withAlpha (0.35f)); g.drawEllipse (k, 0.8f);
-        g.setColour (L.pointer);
-        const float r = k.getWidth() * 0.5f, a = ang (pos);
-        g.drawLine (Line<float> (q.c.getPointOnCircumference (r * 0.25f, a), q.c.getPointOnCircumference (r * 0.95f, a)), 2.2f);
+        // the knob, in 3D: shadow, knurled skirt, bevel, cap, engraved pointer
+        draw3d::knob (g, q.c, q.d, ang (pos));
+        if (tag.isNotEmpty()) {
+            g.setFont (uiFont (9.0f, 2)); g.setColour (L.dim);
+            g.drawText (tag, Rectangle<float> (q.d + 30, 12).withCentre ({ q.c.x, q.c.y + q.d * 0.5f + q.np * 0.75f }), Justification::centred, false);
+        }
         g.setFont (uiFont (11.5f, 2)); g.setColour (L.text);
         g.drawFittedText (name, getLocalBounds().withTop (getHeight() - (int) labelH()), Justification::centred, 1, 0.8f);
         if (led != nullptr) {
@@ -125,18 +90,7 @@ public:
     Word (const String& t = {}) { setButtonText (t); }
     void paintButton (Graphics& g, bool over, bool down) override
     {
-        const auto& L = Look::get();
-        const bool on = getToggleState() || down;
-        const auto r = getLocalBounds().toFloat();
-        g.setFont (uiFont (12.0f, 2));
-        if (on) {
-            g.setColour (L.lit.withAlpha (0.07f));
-            for (float dx = -2; dx <= 2; dx += 1) for (float dy = -2; dy <= 2; dy += 1) if (std::abs (dx) + std::abs (dy) >= 2.5f) g.drawText (getButtonText(), r.translated (dx, dy), Justification::centred, false);
-            g.setColour (L.lit.withAlpha (0.28f));
-            for (auto d : { Point<float> (-1, 0), Point<float> (1, 0), Point<float> (0, -1), Point<float> (0, 1) }) g.drawText (getButtonText(), r.translated (d.x, d.y), Justification::centred, false);
-        }
-        g.setColour (on ? L.lit : (over ? L.text : L.text.withAlpha (0.6f)));
-        g.drawText (getButtonText(), r, Justification::centred, false);
+        draw3d::button (g, getLocalBounds().toFloat(), getButtonText(), getToggleState() || down, over, isEnabled());
     }
 };
 
@@ -148,13 +102,12 @@ public:
     {
         const auto& L = Look::get();
         auto r = getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (L.panel.darker (0.3f)); g.fillRoundedRectangle (r, 4);
-        g.setColour (L.dim.withAlpha (0.35f)); g.drawRoundedRectangle (r, 4, 1.0f);
+        draw3d::well (g, r);
         Path p; const float ax = r.getRight() - 10, ay = r.getCentreY();
         p.startNewSubPath (ax - 3.5f, ay - 2); p.lineTo (ax, ay + 2); p.lineTo (ax + 3.5f, ay - 2);
-        g.setColour (L.text.withAlpha (isMouseOver (true) ? 1.0f : 0.7f)); g.strokePath (p, PathStrokeType (1.5f));
+        g.setColour (L.menuText.withAlpha (isMouseOver (true) ? 1.0f : 0.7f)); g.strokePath (p, PathStrokeType (1.5f));
         if (getSelectedId() == 0 && getTextWhenNothingSelected().isNotEmpty()) {
-            g.setFont (uiFont (12.0f, 1)); g.setColour (L.text.withAlpha (isMouseOver (true) ? 1.0f : 0.8f));
+            g.setFont (uiFont (12.0f, 1)); g.setColour (L.menuText.withAlpha (isMouseOver (true) ? 1.0f : 0.8f));
             g.drawText (getTextWhenNothingSelected(), getLocalBounds().withTrimmedRight (14), Justification::centred, false);
         }
     }
@@ -166,17 +119,22 @@ public:
     void refresh()
     {
         const auto& L = Look::get();
-        setColour (ComboBox::textColourId, L.text); setColour (Label::textColourId, L.text);
-        setColour (PopupMenu::backgroundColourId, L.panel.darker (0.2f)); setColour (PopupMenu::textColourId, L.text);
-        setColour (PopupMenu::highlightedBackgroundColourId, L.section.brighter (0.2f)); setColour (PopupMenu::highlightedTextColourId, L.lit);
-        setColour (TooltipWindow::backgroundColourId, L.panel.darker (0.3f)); setColour (TooltipWindow::textColourId, L.text);
-        setColour (BubbleComponent::backgroundColourId, L.panel.darker (0.3f)); setColour (BubbleComponent::outlineColourId, L.dim);
-        setColour (TooltipWindow::outlineColourId, L.dim);
+        const Colour mb = L.surf[SMenu].average();
+        setColour (ComboBox::textColourId, L.menuText); setColour (Label::textColourId, L.menuText);
+        setColour (PopupMenu::backgroundColourId, mb); setColour (PopupMenu::textColourId, L.menuText);
+        setColour (PopupMenu::highlightedBackgroundColourId, mb.brighter (0.35f)); setColour (PopupMenu::highlightedTextColourId, L.lit);
+        setColour (PopupMenu::headerTextColourId, L.menuText.withAlpha (0.6f));
+        setColour (TooltipWindow::backgroundColourId, mb); setColour (TooltipWindow::textColourId, L.menuText);
+        setColour (BubbleComponent::backgroundColourId, mb); setColour (BubbleComponent::outlineColourId, L.menuText.withAlpha (0.4f));
+        setColour (TooltipWindow::outlineColourId, L.menuText.withAlpha (0.4f));
+        setColour (TextEditor::backgroundColourId, mb); setColour (TextEditor::textColourId, L.menuText); setColour (TextEditor::outlineColourId, L.menuText.withAlpha (0.4f));
+        setColour (AlertWindow::backgroundColourId, L.section); setColour (AlertWindow::textColourId, L.text); setColour (AlertWindow::outlineColourId, L.dim);
+        setColour (TextButton::buttonColourId, L.surf[SButton].average()); setColour (TextButton::textColourOffId, L.buttonText); setColour (TextButton::textColourOnId, L.lit);
     }
     Font getComboBoxFont (ComboBox&) override { return uiFont (12.0f, 1); }
     Font getPopupMenuFont() override { return uiFont (13.0f, 1); }
     void positionComboBoxText (ComboBox& b, Label& l) override { l.setBounds (2, 0, b.getWidth() - 14, b.getHeight()); l.setFont (getComboBoxFont (b)); l.setJustificationType (Justification::centred); }
-    void drawPopupMenuBackground (Graphics& g, int, int) override { g.fillAll (Look::get().panel.darker (0.2f)); }
+    void drawPopupMenuBackground (Graphics& g, int, int) override { g.fillAll (Look::get().surf[SMenu].average()); }
     Font getSliderPopupFont (Slider&) override { return uiFont (12.0f, 1); }
 };
 
@@ -189,91 +147,11 @@ public:
     {
         const auto& L = Look::get();
         auto r = getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (L.panel.darker (0.3f)); g.fillRoundedRectangle (r, 4);
-        g.setColour (L.dim.withAlpha (0.35f)); g.drawRoundedRectangle (r, 4, 1.0f);
-        g.setColour (L.text); g.setFont (uiFont (12.0f, 1));
+        draw3d::well (g, r);
+        g.setColour (L.menuText); g.setFont (uiFont (12.0f, 1));
         g.drawText (noteName ((int) getValue()), r, Justification::centred, false);
     }
 };
-
-//==============================================================================
-// SETTINGS: every colour and the text size. The SETTINGS button or the X closes it.
-class SettingsPage : public Component
-{
-public:
-    std::function<void()> onClose, onChange;
-    SettingsPage()
-    {
-        addAndMakeVisible (close); close.onClick = [this] { if (onClose) onClose(); };
-        for (auto& it : Look::items()) {
-            auto* b = sw.add (new Swatch (it)); addAndMakeVisible (b);
-            b->onPick = [this] { Look::get().save(); if (onChange) onChange(); repaint(); };
-        }
-        size.setRange (0.8, 1.4, 0.01); size.setValue (Look::get().textScale, dontSendNotification);
-        size.setSliderStyle (Slider::LinearHorizontal); size.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
-        size.onValueChange = [this] { Look::get().textScale = (float) size.getValue(); Look::get().save(); if (onChange) onChange(); repaint(); };
-        addAndMakeVisible (size);
-        reset.setButtonText ("RESET ALL"); addAndMakeVisible (reset);
-        reset.onClick = [this] { Look::get() = Look(); Look::get().save(); size.setValue (1.0, dontSendNotification); if (onChange) onChange(); repaint(); };
-    }
-    void paint (Graphics& g) override
-    {
-        const auto& L = Look::get();
-        g.fillAll (Colours::black.withAlpha (0.55f));
-        g.setColour (L.panel.brighter (0.05f)); g.fillRoundedRectangle (box.toFloat(), 8);
-        g.setColour (L.dim.withAlpha (0.4f)); g.drawRoundedRectangle (box.toFloat(), 8, 1.0f);
-        g.setColour (L.text); g.setFont (uiFont (18.0f, 2)); g.drawText ("SETTINGS", box.getX() + 20, box.getY() + 14, 200, 24, Justification::left);
-        g.setFont (uiFont (12.0f, 1)); g.setColour (L.dim);
-        for (int i = 0; i < sw.size(); ++i) g.drawText (Look::items()[(size_t) i].name, sw[i]->getRight() + 10, sw[i]->getY(), 220, sw[i]->getHeight(), Justification::left);
-        g.drawText ("TEXT SIZE", size.getX(), size.getY() - 18, 200, 16, Justification::left);
-    }
-    void resized() override
-    {
-        box = getLocalBounds().withSizeKeepingCentre (420, 470);
-        close.setBounds (box.getRight() - 40, box.getY() + 12, 28, 28);
-        int y = box.getY() + 56;
-        for (auto* s : sw) { s->setBounds (box.getX() + 24, y, 36, 24); y += 32; }
-        size.setBounds (box.getX() + 24, y + 22, box.getWidth() - 48, 22);
-        reset.setBounds (box.getX() + 24, box.getBottom() - 40, 90, 24);
-    }
-    void refresh() { size.setValue (Look::get().textScale, dontSendNotification); repaint(); }
-private:
-    struct X : public Button
-    {
-        X() : Button ("close") {}
-        void paintButton (Graphics& g, bool over, bool) override
-        {
-            auto r = getLocalBounds().toFloat().reduced (7);
-            g.setColour (over ? Look::get().lit : Look::get().text.withAlpha (0.8f));
-            g.drawLine (r.getX(), r.getY(), r.getRight(), r.getBottom(), 2.0f); g.drawLine (r.getRight(), r.getY(), r.getX(), r.getBottom(), 2.0f);
-        }
-    } close;
-    struct Swatch : public Component
-    {
-        explicit Swatch (const Look::Item& i) : item (i) {}
-        std::function<void()> onPick;
-        Look::Item item;
-        void paint (Graphics& g) override { auto r = getLocalBounds().toFloat().reduced (1); g.setColour (Look::get().*item.c); g.fillRoundedRectangle (r, 4); g.setColour (Colours::white.withAlpha (0.3f)); g.drawRoundedRectangle (r, 4, 1); }
-        void mouseUp (const MouseEvent&) override
-        {
-            auto sel = std::make_unique<Picker> (item, onPick);
-            sel->setSize (300, 300);
-            CallOutBox::launchAsynchronously (std::move (sel), getScreenBounds(), nullptr);
-        }
-        struct Picker : public ColourSelector, private ChangeListener
-        {
-            Picker (Look::Item i, std::function<void()> cb) : ColourSelector (ColourSelector::showColourAtTop | ColourSelector::showSliders | ColourSelector::showColourspace), it (i), done (std::move (cb))
-            { setCurrentColour (Look::get().*it.c); addChangeListener (this); }
-            ~Picker() override { removeChangeListener (this); }
-            void changeListenerCallback (ChangeBroadcaster*) override { Look::get().*it.c = getCurrentColour(); if (done) done(); }
-            Look::Item it; std::function<void()> done;
-        };
-    };
-    OwnedArray<Swatch> sw;
-    Slider size; Word reset;
-    Rectangle<int> box;
-};
-
 
 //==============================================================================
 // value box: drag up / down, shows the value as text (keys, transpose, detune, CC numbers)
@@ -286,9 +164,9 @@ public:
     {
         const auto& L = Look::get();
         auto r = getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (L.panel.darker (0.3f)); g.fillRoundedRectangle (r, 4);
-        g.setColour (L.dim.withAlpha (isMouseOverOrDragging() ? 0.7f : 0.35f)); g.drawRoundedRectangle (r, 4, 1.0f);
-        g.setColour (L.text); g.setFont (uiFont (12.0f, 1));
+        draw3d::well (g, r);
+        if (isMouseOverOrDragging()) { g.setColour (L.menuText.withAlpha (0.35f)); g.drawRoundedRectangle (r, 4, 1.0f); }
+        g.setColour (L.menuText); g.setFont (uiFont (12.0f, 1));
         g.drawText (fmt ? fmt ((int) std::round (getValue())) : String ((int) getValue()), r, Justification::centred, false);
     }
 };
@@ -302,13 +180,13 @@ public:
     {
         const auto& L = Look::get();
         auto r = getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (L.panel.darker (0.3f)); g.fillRoundedRectangle (r, 4);
+        draw3d::well (g, r);
         const float v = (float) getValue() / 100.0f, cx = r.getCentreX(), w = r.getWidth() * 0.5f - 3;
         auto bar = Rectangle<float> (v >= 0 ? cx : cx + v * w, r.getY() + 3, std::abs (v) * w, r.getHeight() - 6);
         g.setColour (L.lit.withAlpha (0.75f)); g.fillRoundedRectangle (bar, 2);
         g.setColour (L.dim.withAlpha (0.5f)); g.drawLine (cx, r.getY() + 1, cx, r.getY() + 4, 1.0f); g.drawLine (cx, r.getBottom() - 4, cx, r.getBottom() - 1, 1.0f);
-        g.setColour (L.dim.withAlpha (isMouseOverOrDragging() ? 0.7f : 0.35f)); g.drawRoundedRectangle (r, 4, 1.0f);
-        g.setColour (L.text); g.setFont (uiFont (12.0f, 1));
+        if (isMouseOverOrDragging()) { g.setColour (L.menuText.withAlpha (0.35f)); g.drawRoundedRectangle (r, 4, 1.0f); }
+        g.setColour (L.menuText); g.setFont (uiFont (12.0f, 1));
         const int iv = (int) std::round (getValue());
         g.drawText ((iv > 0 ? "+" : "") + String (iv), r, Justification::centred, false);
     }
@@ -339,10 +217,10 @@ public:
     {
         const auto& L = Look::get();
         g.fillAll (Colours::black.withAlpha (0.55f));
-        g.setColour (L.panel.brighter (0.05f)); g.fillRoundedRectangle (box.toFloat(), 8);
-        g.setColour (L.dim.withAlpha (0.4f)); g.drawRoundedRectangle (box.toFloat(), 8, 1.0f);
+        draw3d::plate (g, SSection, box.toFloat(), 8, false);
         g.setColour (L.text); g.setFont (uiFont (18.0f, 2)); g.drawText (title, box.getX() + 20, box.getY() + 14, 400, 24, Justification::left);
-        for (auto& h : heads) { g.setColour (L.section); g.fillRoundedRectangle (h.second.toFloat(), 6); g.setColour (L.text); g.setFont (uiFont (12.0f, 2)); g.drawText (h.first, h.second.getX() + 10, h.second.getY() + 6, h.second.getWidth() - 20, 14, Justification::left); }
+        for (auto& h : heads) { g.setColour (Colours::black.withAlpha (L.surf[SSection].light() ? 0.07f : 0.16f)); g.fillRoundedRectangle (h.second.toFloat(), 6);
+                                g.setColour (Colours::black.withAlpha (0.25f)); g.drawRoundedRectangle (h.second.toFloat(), 6, 0.8f); g.setColour (L.text); g.setFont (uiFont (12.0f, 2)); g.drawText (h.first, h.second.getX() + 10, h.second.getY() + 6, h.second.getWidth() - 20, 14, Justification::left); }
         g.setColour (L.dim); g.setFont (uiFont (10.5f, 2));
         for (auto& l : labels) g.drawFittedText (l.first, l.second, Justification::centred, 2);
         paintExtra (g);
@@ -559,11 +437,752 @@ private:
 };
 
 //==============================================================================
-class OBEditor : public AudioProcessorEditor, private Timer
+// more 3D parts: the program screen and the keys
+namespace draw3d
+{
+inline void screen (Graphics& g, Rectangle<float> r, const String& txt, float fontH = 15.0f)
+{
+    const auto& L = Look::get();
+    g.setColour (Colours::black.withAlpha (0.55f)); g.fillRoundedRectangle (r.expanded (2.0f).translated (0, 1.0f), 5);
+    g.setColour (Colours::black.withAlpha (0.8f)); g.fillRoundedRectangle (r.expanded (1.0f), 5);
+    tex::paint (g, SScreen, r, 4);
+    ColourGradient gl (Colours::white.withAlpha (0.10f), r.getX(), r.getY(), Colours::white.withAlpha (0.0f), r.getX(), r.getCentreY(), false);
+    g.setGradientFill (gl); g.fillRoundedRectangle (r, 4);
+    g.setColour (L.screenText.withAlpha (0.05f));
+    for (float y = r.getY() + 2; y < r.getBottom() - 1; y += 2.0f) g.drawHorizontalLine ((int) y, r.getX() + 2, r.getRight() - 2);
+    g.setFont (uiFont (fontH, 2));
+    g.setColour (L.screenText.withAlpha (0.22f));
+    for (auto d : { Point<float> (-1, 0), Point<float> (1, 0), Point<float> (0, -1), Point<float> (0, 1) }) g.drawText (txt, r.translated (d.x, d.y).reduced (8, 0), Justification::centred, true);
+    g.setColour (L.screenText); g.drawText (txt, r.reduced (8, 0), Justification::centred, true);
+}
+inline void whiteKey (Graphics& g, Rectangle<float> r, bool down, bool over)
+{
+    const auto& L = Look::get();
+    auto k = r.reduced (0.6f, 0).withTrimmedBottom (down ? 0.0f : 2.0f);
+    L.surf[SKeys].setFill (g, k); g.fillRoundedRectangle (k.withTrimmedTop (-4), 3);
+    if (down) { g.setColour (Colours::black.withAlpha (0.16f)); g.fillRoundedRectangle (k, 3); g.setColour (L.lit.withAlpha (0.18f)); g.fillRoundedRectangle (k.withTrimmedTop (k.getHeight() * 0.6f), 3); }
+    else if (over) { g.setColour (Colours::white.withAlpha (0.12f)); g.fillRoundedRectangle (k, 3); }
+    g.setColour (Colours::black.withAlpha (0.35f)); g.drawRoundedRectangle (k.withTrimmedTop (-4), 3, 0.8f);
+    if (! down) { g.setColour (Colours::black.withAlpha (0.28f)); g.fillRect (k.withTop (k.getBottom()).withHeight (2.0f)); }
+}
+inline void blackKey (Graphics& g, Rectangle<float> r, bool down, bool over)
+{
+    const auto& L = Look::get();
+    g.setColour (Colours::black.withAlpha (0.4f)); g.fillRoundedRectangle (r.translated (1.2f, 1.5f), 2.5f);
+    L.surf[SBlackKeys].setFill (g, r); g.fillRoundedRectangle (r.withTrimmedTop (-4), 2.5f);
+    auto top = r.reduced (r.getWidth() * 0.14f, 0).withTrimmedBottom (r.getHeight() * (down ? 0.05f : 0.12f));
+    ColourGradient tg (Colours::white.withAlpha (0.16f), top.getX(), top.getY(), Colours::white.withAlpha (0.02f), top.getX(), top.getBottom(), false);
+    g.setGradientFill (tg); g.fillRoundedRectangle (top, 2);
+    if (down) { g.setColour (L.lit.withAlpha (0.25f)); g.fillRoundedRectangle (r, 2.5f); }
+    else if (over) { g.setColour (Colours::white.withAlpha (0.08f)); g.fillRoundedRectangle (r, 2.5f); }
+}
+}
+
+//==============================================================================
+// a colour you can click (colour picker) or drag onto a gradient
+struct LivePicker : public ColourSelector, private ChangeListener
+{
+    LivePicker (Colour c, std::function<void (Colour)> cb) : ColourSelector (showColourAtTop | showSliders | showColourspace), done (std::move (cb))
+    { setCurrentColour (c); addChangeListener (this); setSize (300, 300); }
+    ~LivePicker() override { removeChangeListener (this); }
+    void changeListenerCallback (ChangeBroadcaster*) override { if (done) done (getCurrentColour()); }
+    std::function<void (Colour)> done;
+};
+static void pickColour (Component* near, Colour c, std::function<void (Colour)> cb)
+{
+    CallOutBox::launchAsynchronously (std::make_unique<LivePicker> (c, std::move (cb)), near->getScreenBounds(), nullptr);
+}
+class ColourChip : public Component
 {
 public:
-    static constexpr int kW = 1400, kH = 730;
-    explicit OBEditor (OBProcessor& p) : AudioProcessorEditor (p), proc (p), at (p.apvts), zonesPage (p), matrixPage (p), arpPage (p)
+    Colour colour { Colours::grey }; std::function<void (Colour)> onClick;
+    void paint (Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (1.5f);
+        g.setColour (Colours::black.withAlpha (0.45f)); g.fillRoundedRectangle (r.translated (0, 1.2f), 3.5f);
+        g.setColour (colour); g.fillRoundedRectangle (r, 3.5f);
+        g.setColour (Colours::white.withAlpha (isMouseOver() ? 0.7f : 0.3f)); g.drawRoundedRectangle (r, 3.5f, 1.0f);
+    }
+    void mouseEnter (const MouseEvent&) override { repaint(); }
+    void mouseExit (const MouseEvent&) override { repaint(); }
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (dragging || e.getDistanceFromDragStart() < 4) return;
+        if (auto* dc = DragAndDropContainer::findParentDragContainerFor (this)) {
+            dragging = true;
+            Image im (Image::ARGB, 24, 24, true);
+            { Graphics g (im); g.setColour (colour); g.fillRoundedRectangle (1, 1, 22, 22, 4); g.setColour (Colours::white); g.drawRoundedRectangle (1, 1, 22, 22, 4, 1.2f); }
+            dc->startDragging ("colour:" + colour.toString(), this, ScaledImage (im));
+        }
+    }
+    void mouseUp (const MouseEvent& e) override { if (! dragging && e.mouseWasClicked() && onClick) onClick (colour); dragging = false; }
+private:
+    bool dragging = false;
+};
+
+//==============================================================================
+// the gradient of one surface, edited as in Photoshop: click the bar to add a stop, drag a stop to move it,
+// drag it away to remove it, double-click it for its colour; drop a colour from the swatches onto the bar to add
+// a stop there, or onto a stop to recolour it
+class GradientBar : public Component, public DragAndDropTarget
+{
+public:
+    std::function<void (bool final)> onChange; std::function<void()> onSelect;
+    int surf = SPanel, sel = 0;
+    Surface& S() { return Look::get().surf[surf]; }
+    Rectangle<float> bar() const { return getLocalBounds().toFloat().withTrimmedBottom (24).reduced (9, 2); }
+    float xOf (float pos) const { const auto b = bar(); return b.getX() + pos * b.getWidth(); }
+    float posOf (float x) const { const auto b = bar(); return jlimit (0.0f, 1.0f, (x - b.getX()) / b.getWidth()); }
+    Rectangle<float> handle (int i) { return { xOf (S().stops[(size_t) i].pos) - 7.0f, bar().getBottom() + 3.0f, 14.0f, 19.0f }; }
+    void setSurface (int s) { surf = s; sel = jlimit (0, (int) S().stops.size() - 1, sel); repaint(); }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        auto b = bar();
+        { Graphics::ScopedSaveState ss (g); g.reduceClipRegion (b.toNearestInt());
+          for (int i = 0; i < (int) b.getWidth(); i += 8) for (int j = 0; j < (int) b.getHeight(); j += 8)
+            { g.setColour (((i + j) / 8) % 2 ? Colours::white : Colours::lightgrey); g.fillRect (b.getX() + i, b.getY() + j, 8.0f, 8.0f); } }
+        g.setGradientFill (S().gradient (b, 0.0f)); g.fillRoundedRectangle (b, 3);
+        g.setColour (Colours::black.withAlpha (0.6f)); g.drawRoundedRectangle (b, 3, 1);
+        for (int i = 0; i < (int) S().stops.size(); ++i) {
+            if (i == dragging && removing) continue;
+            auto h = handle (i); const bool on = i == sel;
+            Path tri; tri.addTriangle (h.getCentreX(), h.getY() - 1, h.getX() + 2, h.getY() + 6, h.getRight() - 2, h.getY() + 6);
+            g.setColour (on ? L.lit : L.text.withAlpha (0.85f)); g.fillPath (tri);
+            auto sq = h.withTrimmedTop (6).reduced (0.5f);
+            g.setColour (Colours::black.withAlpha (0.5f)); g.fillRoundedRectangle (sq.translated (0, 1), 2);
+            g.setColour (S().stops[(size_t) i].c); g.fillRoundedRectangle (sq, 2);
+            g.setColour (on ? L.lit : Colours::white.withAlpha (0.6f)); g.drawRoundedRectangle (sq, 2, on ? 1.8f : 1.0f);
+        }
+        if (dropX >= 0) { g.setColour (L.lit); g.drawLine (dropX, b.getY() - 2, dropX, b.getBottom() + 22, 2.0f); }
+    }
+    void mouseDown (const MouseEvent& e) override
+    {
+        for (int i = (int) S().stops.size() - 1; i >= 0; --i)
+            if (handle (i).expanded (2).contains (e.position)) { sel = dragging = i; if (onSelect) onSelect(); repaint(); return; }
+        if (bar().expanded (0, 4).contains (e.position)) {
+            const float p = posOf (e.position.x);
+            S().stops.push_back ({ p, S().at (p) });
+            sel = dragging = (int) S().stops.size() - 1; if (onSelect) onSelect(); changed (false);
+        }
+    }
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (dragging < 0) return;
+        removing = S().stops.size() > 2 && std::abs (e.position.y - (bar().getBottom() + 12.0f)) > 42.0f;
+        if (! removing) S().stops[(size_t) dragging].pos = posOf (e.position.x);
+        changed (false);
+    }
+    void mouseUp (const MouseEvent&) override
+    {
+        if (dragging < 0) return;
+        if (removing) { S().stops.erase (S().stops.begin() + dragging); sel = jlimit (0, (int) S().stops.size() - 1, sel > dragging ? sel - 1 : sel); }
+        else sortKeeping();
+        dragging = -1; removing = false;
+        if (onSelect) onSelect();
+        changed (true);
+    }
+    void mouseDoubleClick (const MouseEvent& e) override
+    {
+        for (int i = 0; i < (int) S().stops.size(); ++i) if (handle (i).expanded (2).contains (e.position)) { sel = i; openPicker(); return; }
+    }
+    void openPicker()
+    {
+        const int i = sel; if (i < 0 || i >= (int) S().stops.size()) return;
+        auto* tgt = this;
+        CallOutBox::launchAsynchronously (std::make_unique<LivePicker> (S().stops[(size_t) i].c, [tgt, i] (Colour c) {
+            if (i < (int) tgt->S().stops.size()) { tgt->S().stops[(size_t) i].c = c; tgt->changed (true); } }),
+            localAreaToGlobal (handle (i).toNearestInt()), nullptr);
+    }
+    void setSelectedColour (Colour c) { if (sel >= 0 && sel < (int) S().stops.size()) { S().stops[(size_t) sel].c = c; changed (true); } }
+    // drag and drop of colours
+    bool isInterestedInDragSource (const SourceDetails& d) override { return d.description.toString().startsWith ("colour:"); }
+    void itemDragMove (const SourceDetails& d) override { dropX = jlimit (bar().getX(), bar().getRight(), (float) d.localPosition.x); repaint(); }
+    void itemDragExit (const SourceDetails&) override { dropX = -1; repaint(); }
+    void itemDropped (const SourceDetails& d) override
+    {
+        const Colour c = Colour::fromString (d.description.toString().fromFirstOccurrenceOf ("colour:", false, false));
+        dropX = -1;
+        for (int i = 0; i < (int) S().stops.size(); ++i) if (handle (i).expanded (3).contains (d.localPosition.toFloat())) { S().stops[(size_t) i].c = c; sel = i; if (onSelect) onSelect(); changed (true); return; }
+        const float p = posOf ((float) d.localPosition.x);
+        S().stops.push_back ({ p, c }); sel = (int) S().stops.size() - 1; sortKeeping();
+        if (onSelect) onSelect(); changed (true);
+    }
+    void changed (bool final) { tex::draft() = ! final; Look::get().edited = true; Look::get().touch (surf); repaint(); if (onChange) onChange (final); }
+private:
+    int dragging = -1; bool removing = false; float dropX = -1;
+    void sortKeeping()
+    {
+        auto& st = S().stops; if (sel < 0 || sel >= (int) st.size()) { std::stable_sort (st.begin(), st.end(), [] (const Stop& a, const Stop& b) { return a.pos < b.pos; }); return; }
+        const Stop keep = st[(size_t) sel];
+        std::stable_sort (st.begin(), st.end(), [] (const Stop& a, const Stop& b) { return a.pos < b.pos; });
+        for (int i = 0; i < (int) st.size(); ++i) if (st[(size_t) i].pos == keep.pos && st[(size_t) i].c == keep.c) { sel = i; break; }
+    }
+};
+
+//==============================================================================
+// EYEDROPPER: the whole window as it looks, click anywhere for that colour (right click or Esc cancels)
+class EyeDropper : public Component
+{
+public:
+    Image snap; std::function<void (Colour)> onPick; std::function<void()> onCancel;
+    EyeDropper() { setMouseCursor (MouseCursor::CrosshairCursor); setWantsKeyboardFocus (true); }
+    Colour colourAt (Point<int> p) const
+    {
+        if (! snap.isValid() || getWidth() <= 0 || getHeight() <= 0) return Colours::black;
+        const int x = jlimit (0, snap.getWidth() - 1, p.x * snap.getWidth() / getWidth()), y = jlimit (0, snap.getHeight() - 1, p.y * snap.getHeight() / getHeight());
+        return snap.getPixelAt (x, y).withAlpha (1.0f);
+    }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        auto hint = Rectangle<float> (520, 30).withCentre ({ getWidth() * 0.5f, 28.0f });
+        g.setColour (Colours::black.withAlpha (0.75f)); g.fillRoundedRectangle (hint, 15);
+        g.setColour (Colours::white); g.setFont (uiFont (12.5f, 2));
+        g.drawText ("EYEDROPPER  -  CLICK A COLOUR ANYWHERE  -  RIGHT CLICK OR ESC CANCELS", hint, Justification::centred, false);
+        if (pos.x < 0) return;
+        const Colour c = colourAt (pos);
+        auto e = Rectangle<float> (46, 46).withCentre (pos.toFloat().translated (34, -34));
+        g.setColour (Colours::black.withAlpha (0.5f)); g.fillEllipse (e.expanded (3).translated (0, 2));
+        g.setColour (c); g.fillEllipse (e);
+        g.setColour (Colours::white); g.drawEllipse (e, 2.0f); g.setColour (Colours::black); g.drawEllipse (e.expanded (1.5f), 1.0f);
+        auto t = Rectangle<float> (74, 18).withCentre ({ e.getCentreX(), e.getBottom() + 14 });
+        g.setColour (Colours::black.withAlpha (0.75f)); g.fillRoundedRectangle (t, 9);
+        g.setColour (Colours::white); g.setFont (uiFont (11.0f, 1)); g.drawText ("#" + c.toDisplayString (false), t, Justification::centred, false);
+        g.setColour (L.lit); g.drawLine ((float) pos.x - 6, (float) pos.y, (float) pos.x + 6, (float) pos.y, 1.0f); g.drawLine ((float) pos.x, (float) pos.y - 6, (float) pos.x, (float) pos.y + 6, 1.0f);
+    }
+    void mouseMove (const MouseEvent& e) override { pos = e.getPosition(); repaint(); }
+    void mouseDrag (const MouseEvent& e) override { pos = e.getPosition(); repaint(); }
+    void mouseDown (const MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu()) { if (onCancel) onCancel(); return; }
+        if (onPick) onPick (colourAt (e.getPosition()));
+    }
+    bool keyPressed (const KeyPress& k) override { if (k == KeyPress::escapeKey) { if (onCancel) onCancel(); return true; } return false; }
+private:
+    Point<int> pos { -1, -1 };
+};
+
+//==============================================================================
+// the list of themes: built in, then your own
+class ThemeList : public Component
+{
+public:
+    std::function<void (int builtin, const String& user)> onPick;
+    void refresh() { builtin = Look::builtinNames(); user = Look::userThemes(); repaint(); }
+    int rowH() const { return 22; }
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        g.setColour (Colours::black.withAlpha (L.surf[SSection].light() ? 0.07f : 0.18f)); g.fillRoundedRectangle (getLocalBounds().toFloat(), 6);
+        int y = 4;
+        auto row = [&] (const String& n, bool current) {
+            const auto r = Rectangle<int> (4, y, getWidth() - 8, rowH());
+            const bool lightPlate = L.surf[SSection].light();
+            if (current) { g.setColour (L.lit.withAlpha (lightPlate ? 0.55f : 0.16f)); g.fillRoundedRectangle (r.toFloat(), 4); }
+            else if (r.contains (hover)) { g.setColour (L.text.withAlpha (0.07f)); g.fillRoundedRectangle (r.toFloat(), 4); }
+            g.setColour (current && ! lightPlate ? L.lit : L.text); g.setFont (uiFont (12.0f, current ? 2 : 1));
+            g.drawText (n + (current && L.edited ? "  *" : ""), r.reduced (8, 0), Justification::centredLeft, true);
+            y += rowH();
+        };
+        for (auto& n : builtin) row (n, n == L.theme);
+        y += 8; g.setColour (L.dim); g.setFont (uiFont (10.5f, 2)); g.drawText ("YOUR THEMES", 12, y, getWidth() - 20, 14, Justification::left); y += 18;
+        if (user.isEmpty()) { g.setColour (L.dim.withAlpha (0.8f)); g.setFont (uiFont (11.0f, 1)); g.drawFittedText ("Change a theme, then SAVE THEME", 12, y, getWidth() - 20, 32, Justification::topLeft, 2); }
+        for (auto& n : user) row (n, n == L.theme);
+    }
+    int indexAt (Point<int> p, bool& isUser) const
+    {
+        int y = 4;
+        for (int i = 0; i < builtin.size(); ++i, y += rowH()) if (p.y >= y && p.y < y + rowH()) { isUser = false; return i; }
+        y += 26;
+        for (int i = 0; i < user.size(); ++i, y += rowH()) if (p.y >= y && p.y < y + rowH()) { isUser = true; return i; }
+        return -1;
+    }
+    void mouseMove (const MouseEvent& e) override { hover = e.getPosition(); repaint(); }
+    void mouseExit (const MouseEvent&) override { hover = { -1, -1 }; repaint(); }
+    void mouseDown (const MouseEvent& e) override
+    {
+        bool u = false; const int i = indexAt (e.getPosition(), u);
+        if (i >= 0 && onPick) onPick (u ? -1 : i, u ? user[i] : String());
+    }
+    StringArray builtin, user;
+private:
+    Point<int> hover { -1, -1 };
+};
+
+// how the chosen surface looks on the synth
+class SurfacePreview : public Component
+{
+public:
+    int surf = SPanel;
+    void paint (Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat().reduced (3);
+        switch (surf) {
+            case SKnob: case SCap: {
+                draw3d::plate (g, SSection, r, 6, false);
+                const float d = jmin (r.getWidth(), r.getHeight()) * 0.58f;
+                draw3d::knob (g, r.getCentre().translated (-d * 0.7f, 0), d, -0.9f);
+                draw3d::knob (g, r.getCentre().translated (d * 0.75f, 0), d * 0.72f, 1.2f);
+            } break;
+            case SButton: {
+                draw3d::plate (g, SSection, r, 6, false);
+                draw3d::button (g, r.withSizeKeepingCentre (60, 24).translated (-70, 0), "ON", true, false);
+                draw3d::button (g, r.withSizeKeepingCentre (60, 24), "SAW", false, false);
+                draw3d::button (g, r.withSizeKeepingCentre (70, 24).translated (75, 0), "PULSE", false, true);
+            } break;
+            case SMenu: {
+                draw3d::plate (g, SSection, r, 6, false);
+                auto w = r.withSizeKeepingCentre (130, 24); draw3d::well (g, w);
+                g.setColour (Look::get().menuText); g.setFont (uiFont (12.0f, 1)); g.drawText ("HP2 + LP1", w, Justification::centred, false);
+            } break;
+            case SScreen: draw3d::plate (g, SSection, r, 6, false); draw3d::screen (g, r.withSizeKeepingCentre (jmin (220.0f, r.getWidth() - 30), 30), "WARM PAD"); break;
+            case SKeys: case SBlackKeys: {
+                g.setColour (Colours::black.withAlpha (0.8f)); g.fillRoundedRectangle (r, 6);
+                auto k = r.reduced (8); const float w = k.getWidth() / 10.0f;
+                for (int i = 0; i < 10; ++i) draw3d::whiteKey (g, { k.getX() + i * w, k.getY(), w, k.getHeight() }, i == 2, false);
+                for (int i : { 0, 1, 3, 4, 5, 7, 8 }) draw3d::blackKey (g, { k.getX() + (i + 1) * w - w * 0.3f, k.getY(), w * 0.6f, k.getHeight() * 0.6f }, i == 4, false);
+            } break;
+            case SSection: draw3d::plate (g, SSection, r, 6); break;
+            default: tex::paint (g, surf, r, 6); g.setColour (Colours::black.withAlpha (0.5f)); g.drawRoundedRectangle (r, 6, 1); break;
+        }
+    }
+};
+
+//==============================================================================
+// SETTINGS: THEMES (gradients and materials of every surface), LOOK (text colours and size),
+// HARDWARE (the circuits, components, stages and oversampling), EFFECTS (reverb type, BBD)
+class SettingsPage : public Page
+{
+public:
+    std::function<void()> onLook;                                   // the look changed: repaint everything
+    std::function<void (std::function<void (Colour)>)> onEyedropper;
+    explicit SettingsPage (OBProcessor& p) : Page ("SETTINGS", 1040, 626), proc (p), at (p.apvts)
+    {
+        const char* tn[4] = { "THEMES", "LOOK", "HARDWARE", "EFFECTS" };
+        for (int i = 0; i < 4; ++i) { tabKey[i].setButtonText (tn[i]); addAndMakeVisible (tabKey[i]); tabKey[i].onClick = [this, i] { showTab (i); }; }
+        // THEMES
+        addChildComponent (themes); themes.refresh();
+        themes.onPick = [this] (int b, const String& u) { if (b >= 0) Look::get().applyBuiltin (b); else Look::get().loadUserTheme (u); Look::get().save(); lookChanged (true); };
+        saveTheme.setButtonText ("SAVE THEME"); delTheme.setButtonText ("DELETE"); eyeKey.setButtonText ("EYEDROPPER");
+        for (auto* w : { &saveTheme, &delTheme, &eyeKey }) addChildComponent (w);
+        saveTheme.onClick = [this] { askSaveTheme(); };
+        delTheme.onClick = [this] { if (Look::userThemes().contains (Look::get().theme)) { Look::themeDir().getChildFile (Look::get().theme + ".xml").deleteFile(); themes.refresh(); updateKeys(); } };
+        eyeKey.onClick = [this] { if (onEyedropper) onEyedropper ([this] (Colour c) { addRecent (c); bar.setSelectedColour (c); syncStop(); }); };
+        for (int i = 0; i < kSurfaces; ++i) {
+            surfKey[i].setButtonText (surfName (i)); addChildComponent (surfKey[i]);
+            surfKey[i].onClick = [this, i] { selectSurface (i); };
+        }
+        addChildComponent (bar);
+        bar.onSelect = [this] { syncStop(); };
+        bar.onChange = [this] (bool final) { syncStop(); lookChanged (final); };
+        addChildComponent (stopChip); stopChip.onClick = [this] (Colour) { bar.openPicker(); };
+        angle.name = "ANGLE"; angle.marks = { { 0.0f, "0" }, { 0.25f, "90" }, { 0.5f, "180" }, { 0.75f, "270" }, { 1.0f, "360" } };
+        angle.setRange (0, 360, 1); angle.setDoubleClickReturnValue (true, 90);
+        amount.name = "AMOUNT"; amount.marks = { { 0.0f, "0" }, { 0.5f, "50" }, { 1.0f, "100" } };
+        amount.setRange (0, 1, 0.01); amount.setDoubleClickReturnValue (true, 0.6);
+        for (auto* k : { &angle, &amount }) {
+            addChildComponent (k);
+            k->onDragStart = [] { tex::draft() = true; };
+            k->onDragEnd = [this] { tex::draft() = false; Look::get().touch (bar.surf); lookChanged (true); };
+        }
+        angle.onValueChange = [this] { if (syncing) return; Look::get().surf[bar.surf].angle = (float) angle.getValue(); Look::get().edited = true; Look::get().touch (bar.surf); lookChanged (! angle.isMouseButtonDown()); };
+        amount.onValueChange = [this] { if (syncing) return; Look::get().surf[bar.surf].amount = (float) amount.getValue(); Look::get().edited = true; Look::get().touch (bar.surf); lookChanged (! amount.isMouseButtonDown()); };
+        for (int m = 0; m < kMaterials; ++m) material.addItem (matName (m), m + 1);
+        addChildComponent (material);
+        material.onChange = [this] { if (syncing) return; Look::get().surf[bar.surf].material = material.getSelectedId() - 1; Look::get().edited = true; Look::get().touch (bar.surf); lookChanged (true); };
+        static const uint32 fixed[] = { 0xff000000, 0xff1b1c1e, 0xff3a3d42, 0xff7d8288, 0xffb9bdc1, 0xffdcdfe2, 0xffffffff, 0xff160b04, 0xff3b2416, 0xff5e3b25,
+                                        0xff7a5234, 0xffa77a4f, 0xffe6e1d6, 0xff0f1a14, 0xff9df0b0, 0xffffb43c, 0xffff3b2a, 0xff59a5ff };
+        for (auto c : fixed) { auto* ch = palette.add (new ColourChip()); ch->colour = Colour (c); }
+        for (int i = 0; i < 6; ++i) { auto* ch = recent.add (new ColourChip()); ch->colour = Colours::transparentBlack; }
+        for (auto* ch : palette) { addChildComponent (ch); ch->onClick = [this] (Colour c) { bar.setSelectedColour (c); syncStop(); }; }
+        for (auto* ch : recent) { addChildComponent (ch); ch->onClick = [this] (Colour c) { if (! c.isTransparent()) { bar.setSelectedColour (c); syncStop(); } }; }
+        addChildComponent (preview);
+        // LOOK
+        for (auto& it : Look::items()) {
+            auto* ch = lookChips.add (new ColourChip()); addChildComponent (ch);
+            const auto item = it;
+            ch->onClick = [this, ch, item] (Colour c) { pickColour (ch, c, [this, ch, item] (Colour n) { Look::get().*item.c = n; Look::get().edited = true; Look::get().derive(); ch->colour = n; Look::get().save(); lookChanged (true); }); };
+        }
+        textSize.setRange (0.8, 1.4, 0.01); textSize.setSliderStyle (Slider::LinearHorizontal); textSize.setTextBoxStyle (Slider::NoTextBox, false, 0, 0);
+        textSize.onValueChange = [this] { Look::get().textScale = (float) textSize.getValue(); Look::get().save(); lookChanged (true); };
+        addChildComponent (textSize);
+        resetLook.setButtonText ("RESET TO THEME"); addChildComponent (resetLook);
+        resetLook.onClick = [this] { const int b = Look::builtinNames().indexOf (Look::get().theme); if (b >= 0) Look::get().applyBuiltin (b); else Look::get().loadUserTheme (Look::get().theme); Look::get().save(); lookChanged (true); };
+        // HARDWARE and EFFECTS: the parameters themselves
+        const char* hw[8] = { "hwfilt", "hwfcap", "hwpairs", "hwvco", "caps", "volstage", "mststage", "osq" };
+        for (int i = 0; i < 8; ++i) { addChildComponent (hwBox[i]); at.box (hwBox[i], hw[i]); }
+        const char* fx[3] = { "rvtype", "bbdbw", "bbdnoise" };
+        for (int i = 0; i < 3; ++i) { addChildComponent (fxBox[i]); at.box (fxBox[i], fx[i]); }
+        selectSurface (0);
+        showTab (0);
+    }
+    ~SettingsPage() override { at.clear(); }
+    void showTab (int t)
+    {
+        tab = t;
+        static const int hgt[4] = { 470, 470, 500, 420 };
+        boxH = hgt[jlimit (0, 3, t)]; resized();
+        for (int i = 0; i < 4; ++i) tabKey[i].setToggleState (i == t, dontSendNotification);
+        const bool th = t == 0, lk = t == 1, hw = t == 2, fx = t == 3;
+        for (Component* c : std::initializer_list<Component*> { &themes, &saveTheme, &delTheme, &eyeKey, &bar, &stopChip, &angle, &amount, &material, &preview }) c->setVisible (th);
+        for (auto& k : surfKey) k.setVisible (th);
+        for (auto* ch : palette) ch->setVisible (th);
+        for (auto* ch : recent) ch->setVisible (th && ! ch->colour.isTransparent());
+        for (auto* ch : lookChips) ch->setVisible (lk);
+        textSize.setVisible (lk); resetLook.setVisible (lk);
+        for (auto& b : hwBox) b.setVisible (hw);
+        for (auto& b : fxBox) b.setVisible (fx);
+        refresh();
+        repaint();
+    }
+    void refresh()
+    {
+        themes.refresh(); syncStop();
+        int i = 0; for (auto& it : Look::items()) lookChips[i++]->colour = Look::get().*it.c;
+        textSize.setValue (Look::get().textScale, dontSendNotification);
+        updateKeys(); repaint();
+    }
+    void openTab (int t) { showTab (jlimit (0, 3, t)); }
+    void paintExtra (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim);
+        auto lab = [&] (const String& t, Rectangle<int> r) { g.drawText (t, r, Justification::left, false); };
+        if (tab == 0) {
+            lab ("SURFACE", { surfKey[0].getX() + 2, surfKey[0].getY() - 16, 200, 14 });
+            lab ("GRADIENT  -  CLICK TO ADD A STOP, DRAG TO MOVE, DRAG AWAY TO REMOVE, DOUBLE-CLICK FOR ITS COLOUR", { bar.getX() + 8, bar.getY() - 16, 700, 14 });
+            lab ("STOP COLOUR", { stopChip.getX(), stopChip.getY() - 16, 120, 14 });
+            lab ("MATERIAL", { material.getX(), material.getY() - 16, 120, 14 });
+            lab ("SWATCHES  -  CLICK FOR THE SELECTED STOP, OR DRAG ONTO THE GRADIENT", { palette[0]->getX(), palette[0]->getY() - 16, 600, 14 });
+            if (! recent[0]->colour.isTransparent()) lab ("PICKED", { recent[0]->getX(), recent[0]->getY() - 16, 120, 14 });
+            lab ("PREVIEW", { preview.getX() + 2, preview.getY() - 16, 120, 14 });
+            lab ("THEMES", { themes.getX() + 2, themes.getY() - 16, 120, 14 });
+        } else if (tab == 1) {
+            g.setFont (uiFont (12.0f, 1));
+            int i = 0; for (auto& it : Look::items()) { auto* ch = lookChips[i++]; g.setColour (L.text); g.drawText (it.name, ch->getRight() + 10, ch->getY(), 220, ch->getHeight(), Justification::left); }
+            g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab ("TEXT SIZE", { textSize.getX(), textSize.getY() - 16, 200, 14 });
+            g.setFont (uiFont (11.5f, 1)); g.drawFittedText ("The text colours of the theme in use. Surfaces (panel, sections, knobs, buttons, menus, screen, keys) are edited in THEMES.",
+                                                         Rectangle<int> (box.getX() + 540, box.getY() + 92, 440, 60), Justification::topLeft, 3);
+        } else if (tab == 2) {
+            static const char* hn[8] = { "FILTER CIRCUIT", "FILTER CAPACITORS", "LADDER TRANSISTORS", "OSCILLATOR CIRCUIT", "COUPLING CAPACITORS", "VOLUME STAGE  (RIGHT-CLICK VOLUME)", "MASTER STAGE  (RIGHT-CLICK MASTER)", "OVERSAMPLING" };
+            static const char* hd[8] = {
+                "CEM3372: the Matrix-12's 4-pole OTA filter and its 15 modes. Transistor ladder: the Minimoog's 24 dB filter, softer and losing more bass with emphasis. CA3080 2-pole: the SEM / 8-Voice state-variable filter, 12 dB, it never self-oscillates.",
+                "The four filter capacitors of each voice card. Polystyrene: 1 % tolerance, the tightest peak. Polycarbonate: 2.5 %. Polyester (the tropical fish of the period): 5 % and more loss - the stages spread a little, the peak a little softer.",
+                "For the ladder. Early: all five transistor pairs matched. Late: only the top and bottom pairs matched - the middle stages offset a little, more even harmonics.",
+                "CEM3374 (Matrix-12) and CEM3340 (Memorymoog): chip cores, clean and stable. Discrete Minimoog: the saw slightly curved, round triangle tops, pulses that sag, more drift. Discrete SEM: in between.",
+                "In the voice outputs, the summing bus and the output. Black Gate: the cleanest. 70s electrolytic, 80s tantalum and polyester film: the corner, the slight smear and the trace of distortion of each.",
+                "The stage the VOLUME knob drives: the summing bus. Op-amp: the original, soft only when driven. Transformer: iron, thicker lows. Tube: a triode, even harmonics. Clean: no colour.",
+                "After MASTER: clean (as before), or an op-amp, transformer or tube stage that MASTER drives.",
+                "The voices run at 2x, 4x or 8x the host rate: higher is cleaner in the very top (sync, fast modulation, high notes). 4x takes about 1.8 times the CPU of 2x, 8x about 3.4 times." };
+            for (int i = 0; i < 8; ++i) {
+                g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (hn[i], { hwBox[i].getX(), hwBox[i].getY() - 16, 400, 14 });
+                g.setFont (uiFont (11.0f, 1)); g.setColour (L.text.withAlpha (0.85f));
+                g.drawFittedText (hd[i], Rectangle<int> (hwBox[i].getRight() + 12, hwBox[i].getY() - 14, 230, 58), Justification::topLeft, 5, 0.9f);
+            }
+        } else {
+            static const char* fn[3] = { "REVERB TYPE", "BBD FILTERS", "BBD HISS" };
+            static const char* fd[3] = {
+                "The PlateVerb algorithms: plate, room, chamber, hall and 480, with PlateVerb's input tone, diffusion, modulation and surfaces. Also on the panel.",
+                "Chorus and flanger are bucket-brigade (MN3009-class) models: two BBDs swept 180 degrees apart, a filter before and after each, the BBD's soft saturation and the highs it loses as its clock slows. Vintage: 8 kHz filters, as in the period units. Wide: 12 kHz.",
+                "The BBDs' own hiss, very low. Off by default." };
+            for (int i = 0; i < 3; ++i) {
+                g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (fn[i], { fxBox[i].getX(), fxBox[i].getY() - 16, 300, 14 });
+                g.setFont (uiFont (11.5f, 1)); g.setColour (L.text.withAlpha (0.85f));
+                g.drawFittedText (fd[i], Rectangle<int> (fxBox[i].getRight() + 16, fxBox[i].getY() - 14, 560, 56), Justification::topLeft, 4, 0.9f);
+            }
+        }
+    }
+    void layoutPage() override
+    {
+        const int x0 = box.getX() + 20, y0 = box.getY() + 56;
+        int tx = box.getX() + 150;
+        for (auto& k : tabKey) { const int w = (int) GlyphArrangement::getStringWidth (uiFont (12.0f, 2), k.getButtonText()) + 22; k.setBounds (tx, box.getY() + 14, w, 24); tx += w + 6; }
+        // THEMES
+        themes.setBounds (x0, y0 + 18, 200, box.getBottom() - y0 - 70);
+        saveTheme.setBounds (x0, box.getBottom() - 42, 100, 24); delTheme.setBounds (x0 + 104, box.getBottom() - 42, 70, 24);
+        const int rx = x0 + 222;
+        int sx = rx, sy = y0 + 18;
+        for (int i = 0; i < kSurfaces; ++i) {
+            const int w = (int) GlyphArrangement::getStringWidth (uiFont (12.0f, 2), surfKey[i].getButtonText()) + 20;
+            if (sx + w > box.getRight() - 20) { sx = rx; sy += 26; }
+            surfKey[i].setBounds (sx, sy, w, 24); sx += w + 4;
+        }
+        bar.setBounds (rx - 9, sy + 46, box.getRight() - 20 - rx + 18, 66);
+        const int cy = bar.getBottom() + 28;
+        stopChip.setBounds (rx, cy, 56, 30); eyeKey.setBounds (rx + 64, cy + 3, 100, 24);
+        material.setBounds (rx + 186, cy + 3, 150, 24);
+        angle.setBounds (rx + 360, cy - 24, 110, 104); amount.setBounds (rx + 470, cy - 24, 110, 104);
+        const int py = cy + 104;
+        int px = rx; for (auto* ch : palette) { ch->setBounds (px, py, 26, 26); px += 30; }
+        px = rx + 580; for (auto* ch : recent) { ch->setBounds (px, py + 56, 26, 26); px += 30; }
+        preview.setBounds (rx + 600, cy - 6, box.getRight() - 20 - rx - 600, box.getBottom() - 22 - (cy - 6));
+        for (auto* ch : recent) ch->setBounds (ch->getBounds().withX (rx + (int) (ch->getX() - rx - 580)).withY (py + 50));
+        // LOOK
+        int li = 0; for (auto* ch : lookChips) { ch->setBounds (x0 + 4 + (li / 5) * 250, y0 + 34 + (li % 5) * 40, 40, 26); ++li; }
+        textSize.setBounds (x0 + 4, y0 + 270, 300, 22); resetLook.setBounds (x0 + 4, y0 + 320, 130, 24);
+        // HARDWARE: two columns
+        for (int i = 0; i < 8; ++i) hwBox[i].setBounds (x0 + 4 + (i / 4) * 500, y0 + 34 + (i % 4) * 100, 230, 26);
+        for (int i = 0; i < 3; ++i) fxBox[i].setBounds (x0 + 4, y0 + 34 + i * 100, 230, 26);
+        // the X stays on top
+        for (auto* c : getChildren()) if (dynamic_cast<CloseX*> (c) != nullptr) c->toFront (false);
+    }
+private:
+    OBProcessor& proc; Attach at; int tab = 0; bool syncing = false;
+    Word tabKey[4], saveTheme, delTheme, eyeKey, surfKey[kSurfaces], resetLook;
+    ThemeList themes; GradientBar bar; ColourChip stopChip; Knob angle, amount; Box material; SurfacePreview preview;
+    OwnedArray<ColourChip> palette, recent, lookChips;
+    Slider textSize; Box hwBox[8], fxBox[3];
+    void selectSurface (int i)
+    {
+        for (int k = 0; k < kSurfaces; ++k) surfKey[k].setToggleState (k == i, dontSendNotification);
+        bar.setSurface (i); preview.surf = i; syncStop();
+    }
+    void syncStop()
+    {
+        const auto& S = Look::get().surf[bar.surf];
+        syncing = true;
+        if (bar.sel >= 0 && bar.sel < (int) S.stops.size()) stopChip.colour = S.stops[(size_t) bar.sel].c;
+        angle.setValue (S.angle, dontSendNotification); amount.setValue (S.amount, dontSendNotification); material.setSelectedId (S.material + 1, dontSendNotification);
+        syncing = false;
+        stopChip.repaint(); preview.repaint(); bar.repaint(); themes.repaint();
+    }
+    void addRecent (Colour c)
+    {
+        for (int i = recent.size() - 1; i > 0; --i) recent[i]->colour = recent[i - 1]->colour;
+        recent[0]->colour = c;
+        for (auto* ch : recent) { ch->setVisible (tab == 0 && ! ch->colour.isTransparent()); ch->repaint(); }
+        repaint();
+    }
+    void lookChanged (bool final)
+    {
+        if (final) { tex::draft() = false; Look::get().save(); }
+        themes.refresh(); updateKeys(); preview.repaint(); stopChip.repaint();
+        if (final) { int i = 0; for (auto& it : Look::items()) { lookChips[i]->colour = Look::get().*it.c; lookChips[i++]->repaint(); } syncStop(); }
+        if (onLook) onLook();
+        repaint();
+    }
+    void updateKeys() { const bool u = Look::userThemes().contains (Look::get().theme); delTheme.setEnabled (u); }
+    void askSaveTheme()
+    {
+        auto* w = new AlertWindow ("SAVE THEME", "Every surface (gradient, angle, material) and every text colour.", MessageBoxIconType::NoIcon, this);
+        w->addTextEditor ("name", Look::get().theme + (Look::builtinNames().contains (Look::get().theme) ? " MINE" : ""), "NAME");
+        w->addButton ("SAVE", 1, KeyPress (KeyPress::returnKey)); w->addButton ("CANCEL", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([this, w] (int r) {
+            if (r == 1 && Look::get().saveTheme (w->getTextEditorContents ("name"))) { themes.refresh(); updateKeys(); lookChanged (true); }
+        }), true);
+    }
+};
+
+//==============================================================================
+// PRESETS: the banks as folders on the left, the whole bank as a grid on the right; no scrolling.
+// USER holds your own (SAVE stores the sound, DELETE removes the selected one of yours).
+class Browser : public Page
+{
+public:
+    std::function<void()> onLoaded;
+    explicit Browser (OBProcessor& p) : Page ("PRESETS", 760, 304), proc (p)
+    {
+        saveKey.setButtonText ("SAVE"); delKey.setButtonText ("DELETE");
+        for (auto* w : { &saveKey, &delKey }) addAndMakeVisible (w);
+        saveKey.onClick = [this] { askSave(); }; delKey.onClick = [this] { askDelete(); };
+        pgPrev.setButtonText ("<"); pgNext.setButtonText (">");
+        for (auto* w : { &pgPrev, &pgNext }) addChildComponent (w);
+        pgPrev.onClick = [this] { page = std::max (0, page - 1); repaint(); updateKeys(); };
+        pgNext.onClick = [this] { page = std::min (pages() - 1, page + 1); repaint(); updateKeys(); };
+        rebuild();
+    }
+    void rebuild()
+    {
+        cats.clear(); for (auto& e : obpresets::list()) if (! cats.contains (e.category)) cats.add (e.category);
+        cats.add ("USER"); user = OBProcessor::userPresets();
+        selCat = jlimit (0, cats.size() - 1, selCat); refill(); repaint(); updateKeys();
+    }
+    void showCurrent()
+    {
+        user = OBProcessor::userPresets();
+        const auto& all = obpresets::list();
+        for (int i = 0; i < (int) all.size(); ++i) if (proc.presetName == all[(size_t) i].name) { selCat = cats.indexOf (all[(size_t) i].category); break; }
+        if (user.contains (proc.presetName) && ! isFactory (proc.presetName)) selCat = cats.indexOf ("USER");
+        selCat = jmax (0, selCat); refill();
+        const int k = items.indexOf (proc.presetName); if (k >= 0) page = k / perPage();
+        repaint(); updateKeys();
+    }
+    void paintExtra (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        const auto ca = catArea();
+        g.setColour (Colours::black.withAlpha (L.surf[SSection].light() ? 0.07f : 0.18f)); g.fillRoundedRectangle (ca.toFloat(), 6);
+        for (int c = 0; c < cats.size(); ++c) {
+            const auto r = catRect (c); const bool on = c == selCat, hv = c == hoverCat;
+            const bool lp = L.surf[SSection].light();
+            if (on) { g.setColour (L.lit.withAlpha (lp ? 0.55f : 0.14f)); g.fillRoundedRectangle (r.toFloat().reduced (3, 1), 4); }
+            else if (hv) { g.setColour (L.text.withAlpha (0.06f)); g.fillRoundedRectangle (r.toFloat().reduced (3, 1), 4); }
+            g.setColour (on && ! lp ? L.lit : L.text); g.setFont (uiFont (12.5f, on ? 2 : 1));
+            g.drawText (cats[c], r.reduced (12, 0).withTrimmedRight (30), Justification::centredLeft, true);
+            g.setColour (L.dim); g.setFont (uiFont (11.0f, 1)); g.drawText (String (count (cats[c])), r.reduced (12, 0), Justification::centredRight, false);
+        }
+        const int pp = perPage(), first = page * pp;
+        for (int k = first; k < std::min (items.size(), first + pp); ++k) {
+            const auto r = cellRect (k - first); const bool cur = items[k] == proc.presetName, hv = k == hoverItem;
+            const bool lp = L.surf[SSection].light();
+            if (cur) { g.setColour (L.lit.withAlpha (lp ? 0.55f : 0.16f)); g.fillRoundedRectangle (r.toFloat().reduced (3, 2), 4); }
+            else if (hv) { g.setColour (L.text.withAlpha (0.07f)); g.fillRoundedRectangle (r.toFloat().reduced (3, 2), 4); }
+            g.setColour (L.dim); g.setFont (uiFont (11.0f, 1)); g.drawText (String (k + 1).paddedLeft ('0', 2), r.withWidth (34).withTrimmedLeft (8), Justification::centredLeft, false);
+            g.setColour (cur && ! lp ? L.lit : L.text); g.setFont (uiFont (13.0f, cur ? 2 : 1));
+            g.drawText (items[k], r.withTrimmedLeft (38).withTrimmedRight (6), Justification::centredLeft, true);
+        }
+        if (items.isEmpty()) { g.setColour (L.dim); g.setFont (uiFont (13.0f, 1)); g.drawText ("No presets of yours yet. SAVE stores the sound as it is now.", gridArea().withHeight (40), Justification::centred, true); }
+        if (pages() > 1) { g.setColour (L.dim); g.setFont (uiFont (12.0f, 1)); g.drawText ("PAGE " + String (page + 1) + " / " + String (pages()), pgArea(), Justification::centred, false); }
+    }
+    void layoutPage() override
+    {
+        saveKey.setBounds (box.getX() + 16, box.getBottom() - 38, 70, 24); delKey.setBounds (box.getX() + 92, box.getBottom() - 38, 80, 24);
+        const auto pa = pgArea(); pgPrev.setBounds (pa.getX() - 30, pa.getY(), 26, pa.getHeight()); pgNext.setBounds (pa.getRight() + 4, pa.getY(), 26, pa.getHeight());
+        page = jlimit (0, std::max (0, pages() - 1), page); updateKeys();
+    }
+    void mouseMove (const MouseEvent& e) override { setHover (e.getPosition()); }
+    void mouseExit (const MouseEvent&) override { hoverCat = hoverItem = -1; repaint(); }
+    void mouseDown (const MouseEvent& e) override
+    {
+        const auto pt = e.getPosition();
+        if (! box.contains (pt)) { Page::mouseDown (e); return; }
+        for (int c = 0; c < cats.size(); ++c) if (catRect (c).contains (pt)) { selCat = c; page = 0; refill(); repaint(); updateKeys(); return; }
+        const int k = itemAt (pt);
+        if (k >= 0) {
+            if (cats[selCat] == "USER") proc.loadUserPreset (items[k]);
+            else { const auto& all = obpresets::list(); for (int i = 0; i < (int) all.size(); ++i) if (items[k] == all[(size_t) i].name) { proc.loadPreset (i); break; } }
+            repaint(); updateKeys(); if (onLoaded) onLoaded();
+        }
+    }
+private:
+    OBProcessor& proc; Word saveKey, delKey, pgPrev, pgNext;
+    StringArray cats, items, user; int selCat = 0, page = 0, hoverCat = -1, hoverItem = -1;
+    static bool isFactory (const String& n) { for (auto& e : obpresets::list()) if (n == e.name) return true; return false; }
+    Rectangle<int> catArea() const { return { box.getX() + 14, box.getY() + 50, 200, box.getHeight() - 100 }; }
+    Rectangle<int> catRect (int c) const { return { box.getX() + 14, box.getY() + 54 + c * 31, 200, 31 }; }
+    Rectangle<int> gridArea() const { return { box.getX() + 228, box.getY() + 50, box.getWidth() - 244, box.getHeight() - 96 }; }
+    Rectangle<int> pgArea() const { return { box.getRight() - 170, box.getBottom() - 38, 110, 24 }; }
+    int cols() const { return 2; }
+    int rowsPer() const { return std::max (1, gridArea().getHeight() / 32); }
+    int rowsUsed() const { return jlimit (1, rowsPer(), (items.size() + cols() - 1) / cols()); }
+    int perPage() const { return cols() * rowsPer(); }
+    int pages() const { return std::max (1, (items.size() + perPage() - 1) / perPage()); }
+    Rectangle<int> cellRect (int k) const { const auto ga = gridArea(); const int rp = rowsUsed(), cw = ga.getWidth() / cols(); return { ga.getX() + (k / rp) * cw, ga.getY() + (k % rp) * 32, cw, 32 }; }
+    int itemAt (Point<int> pt) const { const int pp = perPage(), first = page * pp; for (int k = first; k < std::min (items.size(), first + pp); ++k) if (cellRect (k - first).contains (pt)) return k; return -1; }
+    void setHover (Point<int> pt)
+    {
+        int hc = -1; for (int c = 0; c < cats.size(); ++c) if (catRect (c).contains (pt)) hc = c;
+        const int hi = itemAt (pt); if (hc != hoverCat || hi != hoverItem) { hoverCat = hc; hoverItem = hi; repaint(); }
+    }
+    int count (const String& cat) const { if (cat == "USER") return user.size(); int n = 0; for (auto& e : obpresets::list()) if (cat == e.category) ++n; return n; }
+    void refill()
+    {
+        items.clear();
+        if (cats[selCat] == "USER") items = user;
+        else for (auto& e : obpresets::list()) if (cats[selCat] == e.category) items.add (e.name);
+    }
+    void updateKeys()
+    {
+        const bool multi = pages() > 1; pgPrev.setVisible (multi); pgNext.setVisible (multi);
+        delKey.setEnabled (user.contains (proc.presetName) && ! isFactory (proc.presetName));
+    }
+    void askSave()
+    {
+        auto* w = new AlertWindow ("SAVE PRESET", "The sound with all its settings: oscillators, filter, contours, modulation, matrix, effects and arpeggiator. (Zones, voices and the hardware settings stay with the session.)", MessageBoxIconType::NoIcon, this);
+        w->addTextEditor ("name", proc.presetName.isEmpty() ? String ("NEW SOUND") : proc.presetName, "NAME");
+        w->addButton ("SAVE", 1, KeyPress (KeyPress::returnKey)); w->addButton ("CANCEL", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([this, w] (int r) {
+            if (r == 1 && proc.saveUserPreset (w->getTextEditorContents ("name"))) { user = OBProcessor::userPresets(); selCat = cats.indexOf ("USER"); refill(); showCurrent(); if (onLoaded) onLoaded(); }
+        }), true);
+    }
+    void askDelete()
+    {
+        const String n = proc.presetName; if (! user.contains (n)) return;
+        auto* w = new AlertWindow ("DELETE PRESET", "Delete " + n + "?", MessageBoxIconType::NoIcon, this);
+        w->addButton ("DELETE", 1); w->addButton ("CANCEL", 0, KeyPress (KeyPress::escapeKey));
+        w->enterModalState (true, ModalCallbackFunction::create ([this, n] (int r) { if (r == 1) { proc.deleteUserPreset (n); user = OBProcessor::userPresets(); refill(); repaint(); updateKeys(); } }), true);
+    }
+};
+
+// the program screen in the header: shows the sound, click for the presets
+class ProgramDisplay : public Component, public SettableTooltipClient
+{
+public:
+    String text { "PRESETS" }; std::function<void()> onClick;
+    void paint (Graphics& g) override { draw3d::screen (g, getLocalBounds().toFloat().reduced (3.0f), text, 14.0f); }
+    void mouseUp (const MouseEvent& e) override { if (e.mouseWasClicked() && onClick) onClick(); }
+};
+
+// VOLUME and MASTER: a right click chooses the stage they drive
+class StageKnob : public Knob
+{
+public:
+    std::function<void()> onMenu;
+    void mouseDown (const MouseEvent& e) override { if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); return; } Knob::mouseDown (e); }
+    void mouseDrag (const MouseEvent& e) override { if (e.mods.isPopupMenu()) return; Knob::mouseDrag (e); }
+    void mouseUp (const MouseEvent& e) override { if (e.mods.isPopupMenu()) return; Knob::mouseUp (e); }
+};
+
+// the keyboard that folds out under the panel: play it with the mouse (MIDI channel 1, velocity from where the key
+// is struck); it also shows the notes coming in
+class Keys : public Component, private MidiKeyboardState::Listener, private Timer
+{
+public:
+    explicit Keys (MidiKeyboardState& s) : state (s) { state.addListener (this); startTimerHz (30); setRepaintsOnMouseActivity (false); }
+    ~Keys() override { state.removeListener (this); }
+    static constexpr int lo = 24, hi = 96;
+    static bool isBlack (int n) { const int k = n % 12; return k == 1 || k == 3 || k == 6 || k == 8 || k == 10; }
+    static int whiteIndex (int n) { int w = 0; for (int i = lo; i < n; ++i) if (! isBlack (i)) ++w; return w; }
+    static int nWhite() { return whiteIndex (hi + 1); }
+    Rectangle<float> keyRect (int n) const
+    {
+        const float ww = getWidth() / (float) nWhite();
+        if (! isBlack (n)) return { whiteIndex (n) * ww, 0.0f, ww, (float) getHeight() };
+        return { whiteIndex (n) * ww - ww * 0.31f, 0.0f, ww * 0.62f, getHeight() * 0.62f };
+    }
+    int noteAt (Point<float> p) const
+    {
+        for (int n = lo; n <= hi; ++n) if (isBlack (n) && keyRect (n).contains (p)) return n;
+        for (int n = lo; n <= hi; ++n) if (! isBlack (n) && keyRect (n).contains (p)) return n;
+        return -1;
+    }
+    bool isOn (int n) const { return n == mouseNote || state.isNoteOnForChannels (0xffff, n); }
+    void paint (Graphics& g) override
+    {
+        g.setColour (Colours::black.withAlpha (0.85f)); g.fillRect (getLocalBounds());
+        for (int n = lo; n <= hi; ++n) if (! isBlack (n)) {
+            const auto r = keyRect (n); draw3d::whiteKey (g, r, isOn (n), n == hover);
+            if (n % 12 == 0) { g.setColour (Colours::black.withAlpha (0.45f)); g.setFont (uiFont (9.0f, 1)); g.drawText ("C" + String (n / 12 - 1), r.withTrimmedTop (r.getHeight() - 16), Justification::centred, false); }
+        }
+        for (int n = lo; n <= hi; ++n) if (isBlack (n)) draw3d::blackKey (g, keyRect (n), isOn (n), n == hover);
+    }
+    void mouseDown (const MouseEvent& e) override { press (e); }
+    void mouseDrag (const MouseEvent& e) override { const int n = noteAt (e.position); if (n != mouseNote) { release(); if (n >= 0) press (e); } }
+    void mouseUp (const MouseEvent&) override { release(); }
+    void mouseMove (const MouseEvent& e) override { const int n = noteAt (e.position); if (n != hover) { hover = n; repaint(); } }
+    void mouseExit (const MouseEvent&) override { hover = -1; repaint(); }
+private:
+    MidiKeyboardState& state; int mouseNote = -1, hover = -1; std::atomic<bool> dirty { false };
+    void press (const MouseEvent& e)
+    {
+        const int n = noteAt (e.position); if (n < 0) return;
+        const auto r = keyRect (n);
+        mouseNote = n; state.noteOn (1, n, jlimit (0.25f, 1.0f, 0.35f + 0.65f * (e.position.y - r.getY()) / r.getHeight())); repaint();
+    }
+    void release() { if (mouseNote >= 0) { state.noteOff (1, mouseNote, 0.0f); mouseNote = -1; repaint(); } }
+    void handleNoteOn (MidiKeyboardState*, int, int, float) override { dirty = true; }
+    void handleNoteOff (MidiKeyboardState*, int, int, float) override { dirty = true; }
+    void timerCallback() override { if (dirty.exchange (false)) repaint(); }
+};
+
+//==============================================================================
+class OBEditor : public AudioProcessorEditor, public DragAndDropContainer, private Timer
+{
+public:
+    static constexpr int kW = 1400, kH = 730, kKb = 124;
+    explicit OBEditor (OBProcessor& p) : AudioProcessorEditor (p), proc (p), at (p.apvts), zonesPage (p), matrixPage (p), arpPage (p),
+                                         settings (p), browser (p), keys (p.keyState)
     {
         setLookAndFeel (&lnf);
         addAndMakeVisible (content);
@@ -576,10 +1195,17 @@ public:
             content.addChildComponent (*pages[i]);
             pages[i]->onClose = [this] { showPage (-1); };
         }
-        buildPresetMenu();
-        presets.onChange = [this] { const int id = presets.getSelectedId(); if (id > 0) { proc.loadPreset (id - 1); } presets.setSelectedId (0, dontSendNotification); presets.setTextWhenNothingSelected (proc.presetName.isEmpty() ? "PRESETS" : proc.presetName); };
-        presets.setTextWhenNothingSelected (proc.presetName.isEmpty() ? "PRESETS" : proc.presetName);
-        content.addAndMakeVisible (presets);
+        // the program: < screen >, the screen opens the presets
+        content.addAndMakeVisible (display); display.onClick = [this] { showBrowser (! browser.isVisible()); };
+        display.setTooltip ("The presets: banks and your own (SAVE / DELETE)");
+        prevKey.setButtonText ("<"); nextKey.setButtonText (">");
+        for (auto* w : { &prevKey, &nextKey }) content.addAndMakeVisible (*w);
+        prevKey.onClick = [this] { stepProgram (-1); }; nextKey.onClick = [this] { stepProgram (1); };
+        content.addChildComponent (browser); browser.onClose = [this] { showBrowser (false); };
+        browser.onLoaded = [this] { display.text = proc.presetName; display.repaint(); };
+        keysKey.setButtonText ("KEYS"); keysKey.setTooltip ("A keyboard to play with the mouse"); content.addAndMakeVisible (keysKey);
+        keysKey.onClick = [this] { setKeyboard (! kbOpen); };
+        content.addChildComponent (keys);
         content.addAndMakeVisible (caps); at.box (caps, "caps");
         caps.setTooltip ("The capacitors in the voice outputs, the summing bus and the output stage");
         settingsKey.setButtonText ("SETTINGS"); settingsKey.onClick = [this] { showSettings (! settings.isVisible()); };
@@ -618,6 +1244,7 @@ public:
         const char* fe[4] = { "fa", "fd", "fs", "fr" }; const char* ae[4] = { "aa", "ad", "as", "ar" };
         for (int i = 0; i < 4; ++i) { knob (fEnv[i], adsr[i], zeroTen(), fe[i]); knob (aEnv[i], adsr[i], zeroTen(), ae[i]); }
         knob (vel, "VELOCITY", zeroTen(), "vel"); knob (vol, "VOLUME", zeroTen(), "vol");
+        vol.setTooltip ("Right-click: the stage VOLUME drives (the summing bus)"); vol.onMenu = [this] { stageMenu (vol, "volstage"); };
         // modulation and output
         knob (modmix, "MOD MIX", { { 0.0f, "SRC" }, { 0.2f, "" }, { 0.4f, "" }, { 0.6f, "" }, { 0.8f, "" }, { 1.0f, "NOISE" } }, "modmix");
         content.addAndMakeVisible (modWave); at.box (modWave, "modwave");
@@ -630,10 +1257,12 @@ public:
         knob (spread, "SPREAD", zeroTen(), "spread");
         spread.setTooltip ("Spreads the voices left and right, on top of each voice's own pan");
         knob (master, "MASTER", { { 0.0f, "-24" }, { 0.2f, "-18" }, { 0.4f, "-12" }, { 0.6f, "-6" }, { 0.8f, "0" }, { 1.0f, "+6" } }, "master");
+        master.setTooltip ("Right-click: the stage after MASTER"); master.onMenu = [this] { stageMenu (master, "mststage"); };
         // effects
         fxOn[0].setButtonText ("ON"); fxOn[1].setButtonText ("ON"); fxOn[2].setButtonText ("ON");
         word (fxOn[0], "fxmodon"); word (fxOn[1], "dlon"); word (fxOn[2], "rvon");
         content.addAndMakeVisible (fxType); at.box (fxType, "fxmodtype");
+        content.addAndMakeVisible (rvType); at.box (rvType, "rvtype"); rvType.setTooltip ("The PlateVerb algorithm");
         dlSync.setButtonText ("SYNC"); dlPing.setButtonText ("PING-PONG"); word (dlSync, "dlsync"); word (dlPing, "dlping");
         auto& R = proc.apvts;
         auto rangeOf = [&R] (const char* id) { return R.getParameterRange (id); };
@@ -658,61 +1287,113 @@ public:
         knob (rvDamp, "DAMP", pctProp (rangeOf ("rvdamp"), { 1000, 3000, 6000, 12000, 20000 }, [] (float v) { return String ((int) (v / 1000)) + "k"; }), "rvdamp");
         knob (rvMix, "MIX", pctMarks(), "rvmix");
 
-        addChildComponent (settings);
+        content.addChildComponent (settings);
         settings.onClose = [this] { showSettings (false); };
-        settings.onChange = [this] { lnf.refresh(); repaintAll(); };
+        settings.onLook = [this] { lnf.refresh(); repaintAll(); };
+        settings.onEyedropper = [this] (std::function<void (Colour)> cb) { startEyedropper (std::move (cb)); };
+        addChildComponent (dropper);
         tooltips = std::make_unique<TooltipWindow> (this, 700);
 
         setResizable (true, true);
-        if (auto* c = getConstrainer()) { c->setFixedAspectRatio ((double) kW / kH); c->setSizeLimits (kW * 6 / 10, kH * 6 / 10, kW * 2, kH * 2); }
+        updateConstrainer();
         setSize (kW, kH);
+        display.text = proc.presetName.isEmpty() ? String ("PRESETS") : proc.presetName;
         startTimerHz (30);
     }
     ~OBEditor() override { at.clear(); setLookAndFeel (nullptr); }
 
-    void openForShot (int i) { if (i == 3) showSettings (true); else showPage (i); }
+    // for pictures: page 0-2 the pages, 3 settings, 4 presets, 5 the keyboard, 6-9 settings tabs; theme: a built-in theme
+    void openForShot (int i, int theme = -1)
+    {
+        if (theme >= 0) { Look::get().applyBuiltin (theme); lnf.refresh(); repaintAll(); }
+        if (i == 3 || (i >= 6 && i <= 9)) { showSettings (true); settings.openTab (i >= 6 ? i - 6 : 0); }
+        else if (i == 4) showBrowser (true);
+        else if (i == 5) setKeyboard (true);
+        else showPage (i);
+    }
+    int contentH() const { return kH + (kbOpen ? kKb : 0); }
     void paint (Graphics& g) override { g.fillAll (Look::get().panel); }
     void resized() override
     {
         scale = (float) getWidth() / kW;
-        content.setBounds (0, 0, kW, kH); content.setTransform (AffineTransform::scale (scale));
+        content.setBounds (0, 0, kW, contentH()); content.setTransform (AffineTransform::scale (scale));
         zoomPct.setButtonText (String ((int) std::round (scale * 100)) + "%");
-        settings.setBounds (getLocalBounds());
+        dropper.setBounds (getLocalBounds());
         layout();
     }
 
 private:
     struct Content : public Component
     {
-        std::vector<std::pair<String, Rectangle<int>>> sections, labels;
+        std::vector<std::pair<String, Rectangle<int>>> sections, labels; Rectangle<int> keyBed;
         void paint (Graphics& g) override
         {
             const auto& L = Look::get();
-            g.fillAll (L.panel);
-            g.setColour (L.text); g.setFont (uiFont (30.0f, 2)); g.drawText ("OBM-8", 20, 10, 140, 36, Justification::left);
-            g.setColour (L.dim); g.setFont (uiFont (10.5f, 1));
-            g.drawText ("12 VOICES  -  OBERHEIM MATRIX-12 CIRCUITS", 152, 22, 300, 14, Justification::left);
+            tex::paint (g, SPanel, getLocalBounds().toFloat(), 0);
+            // the header strip
+            tex::paint (g, SHeader, Rectangle<float> (0, 0, (float) getWidth(), 50.0f), 0);
+            g.setColour (Colours::black.withAlpha (0.55f)); g.fillRect (0.0f, 50.0f, (float) getWidth(), 1.2f);
+            g.setColour (Colours::white.withAlpha (0.07f)); g.fillRect (0.0f, 51.2f, (float) getWidth(), 1.0f);
+            g.setColour (Colours::black.withAlpha (0.35f)); g.setFont (uiFont (30.0f, 2)); g.drawText ("OBM-8", 20, 11, 140, 36, Justification::left);
+            g.setColour (L.headText); g.drawText ("OBM-8", 20, 10, 140, 36, Justification::left);
+            g.setColour (L.headText.withAlpha (0.7f)); g.setFont (uiFont (10.5f, 1));
+            g.drawText ("12 VOICES  -  ANALOG CIRCUITS", 152, 22, 300, 14, Justification::left);
             for (auto& s : sections) {
-                g.setColour (L.section); g.fillRoundedRectangle (s.second.toFloat(), 6);
+                draw3d::plate (g, SSection, s.second.toFloat(), 6);
                 g.setColour (L.text); g.setFont (uiFont (12.0f, 2));
-                g.drawText (s.first, s.second.getX() + 10, s.second.getY() + 6, s.second.getWidth() - 20, 14, Justification::left);
+                g.drawText (s.first, s.second.getX() + 16, s.second.getY() + 6, s.second.getWidth() - 32, 14, Justification::left);
             }
-            g.setColour (L.dim); g.setFont (uiFont (10.5f, 2));
-            for (auto& l : labels) g.drawFittedText (l.first, l.second, Justification::centred, 2);
+            g.setFont (uiFont (10.5f, 2));
+            for (auto& l : labels) { g.setColour (l.second.getY() < 50 ? L.headText.withAlpha (0.75f) : L.dim); g.drawFittedText (l.first, l.second, Justification::centred, 2); }
+            if (keyBed.getHeight() > 0) {      // the key bed: a dark slot, the case around it
+                auto kb = keyBed.toFloat();
+                draw3d::plate (g, SHeader, kb.expanded (6, 6), 6, false);
+                g.setColour (Colours::black.withAlpha (0.9f)); g.fillRoundedRectangle (kb.expanded (2), 3);
+            }
         }
     } content;
 
     void knob (Knob& k, const String& name, std::vector<Mark> m, const String& id) { k.name = name; k.marks = std::move (m); content.addAndMakeVisible (k); at.slider (k, id); }
     void word (Word& w, const String& id) { content.addAndMakeVisible (w); at.toggle (w, id); }
-    void buildPresetMenu()
+    // < and >: every factory preset, then yours
+    void stepProgram (int d)
     {
-        presets.clear (dontSendNotification);
-        String cat;
-        const auto& all = obpresets::list();
-        for (int i = 0; i < (int) all.size(); ++i) {
-            if (cat != all[(size_t) i].category) { cat = all[(size_t) i].category; presets.addSectionHeading (cat); }
-            presets.addItem (all[(size_t) i].name, i + 1);
-        }
+        StringArray all; for (auto& e : obpresets::list()) all.add (e.name);
+        const auto user = OBProcessor::userPresets(); const int nf = all.size(); all.addArray (user);
+        if (all.isEmpty()) return;
+        int i = all.indexOf (proc.presetName);
+        i = i < 0 ? (d > 0 ? 0 : all.size() - 1) : (i + d + all.size()) % all.size();
+        if (i < nf) proc.loadPreset (i); else proc.loadUserPreset (all[i]);
+        display.text = proc.presetName; display.repaint();
+        if (browser.isVisible()) browser.showCurrent();
+    }
+    void stageMenu (StageKnob& k, const char* id)
+    {
+        auto* prm = proc.apvts.getParameter (id); if (prm == nullptr) return;
+        const int cur = (int) proc.apvts.getRawParameterValue (id)->load();
+        PopupMenu m; m.addSectionHeader (String (id) == "volstage" ? "VOLUME DRIVES" : "AFTER MASTER");
+        for (int t = 0; t < obm::kStageTypes; ++t) m.addItem (t + 1, obm::stageName (t), true, t == cur);
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&k), [prm] (int r) {
+            if (r > 0) { prm->beginChangeGesture(); prm->setValueNotifyingHost (prm->convertTo0to1 ((float) (r - 1))); prm->endChangeGesture(); } });
+    }
+    void updateConstrainer()
+    {
+        if (auto* c = getConstrainer()) { c->setFixedAspectRatio ((double) kW / contentH()); c->setSizeLimits (kW * 6 / 10, contentH() * 6 / 10, kW * 2, contentH() * 2); }
+    }
+    void setKeyboard (bool on)
+    {
+        kbOpen = on; keysKey.setToggleState (on, dontSendNotification);
+        updateConstrainer();
+        setSize (getWidth(), (int) std::round (getWidth() * (double) contentH() / kW));
+        resized();
+    }
+    void startEyedropper (std::function<void (Colour)> cb)
+    {
+        settings.setVisible (false);
+        dropper.snap = createComponentSnapshot (getLocalBounds(), true, 1.0f);
+        dropper.onPick = [this, cb] (Colour c) { dropper.setVisible (false); showSettings (true); if (cb) cb (c); };
+        dropper.onCancel = [this] { dropper.setVisible (false); showSettings (true); };
+        dropper.setVisible (true); dropper.toFront (true); dropper.grabKeyboardFocus();
     }
 
     void layout()
@@ -720,13 +1401,15 @@ private:
         auto& S = content.sections; S.clear(); auto& Lb = content.labels; Lb.clear();
         const int pad = 10, R = 107, head = 24;
         // header: page keys, presets, capacitors, zoom, settings
-        int x = 500;
+        int x = 468;
         const int kw[3] = { 64, 70, 44 };
-        for (int i = 0; i < 3; ++i) { pageKey[i].setBounds (x, 16, kw[i], 24); x += kw[i] + 6; }
-        presets.setBounds (x + 14, 16, 220, 24); x += 244;
-        Lb.push_back ({ "CAPS", { x + 4, 21, 40, 14 } }); caps.setBounds (x + 46, 16, 118, 24);
-        zoomOut.setBounds (kW - 226, 16, 22, 24); zoomPct.setBounds (kW - 202, 16, 46, 24); zoomIn.setBounds (kW - 154, 16, 22, 24);
-        settingsKey.setBounds (kW - 116, 16, 96, 24);
+        for (int i = 0; i < 3; ++i) { pageKey[i].setBounds (x, 13, kw[i], 24); x += kw[i] + 6; }
+        x += 8;
+        prevKey.setBounds (x, 13, 26, 24); display.setBounds (x + 28, 10, 186, 30); nextKey.setBounds (x + 216, 13, 26, 24); x += 254;
+        Lb.push_back ({ "CAPS", { x, 18, 40, 14 } }); caps.setBounds (x + 42, 13, 126, 24); x += 178;
+        keysKey.setBounds (x, 13, 56, 24);
+        zoomOut.setBounds (kW - 226, 13, 22, 24); zoomPct.setBounds (kW - 202, 13, 46, 24); zoomIn.setBounds (kW - 154, 13, 22, 24);
+        settingsKey.setBounds (kW - 116, 13, 96, 24);
 
         const int top = 52;
         Rectangle<int> osc (pad, top, 646, 3 * R + head + 4); S.push_back ({ "OSCILLATORS  -  MIXER", osc });
@@ -767,7 +1450,7 @@ private:
         S.push_back ({ "CHORUS  -  FLANGER", fxr[0] }); S.push_back ({ "DELAY", fxr[1] }); S.push_back ({ "REVERB", fxr[2] });
         fxOn[0].setBounds (fxr[0].getRight() - 158, fy + 3, 40, 20); fxType.setBounds (fxr[0].getRight() - 112, fy + 3, 104, 20);
         fxOn[1].setBounds (fxr[1].getRight() - 186, fy + 3, 40, 20); dlSync.setBounds (fxr[1].getRight() - 142, fy + 3, 50, 20); dlPing.setBounds (fxr[1].getRight() - 88, fy + 3, 80, 20);
-        fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20);
+        fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20); rvType.setBounds (fxr[2].getRight() - 150, fy + 3, 98, 20);
         auto row = [&] (Rectangle<int> r, std::initializer_list<Knob*> ks) {
             const int n = (int) ks.size(), w = (r.getWidth() - 8) / n; int i = 0;
             for (auto* k : ks) k->setBounds (r.getX() + 4 + i++ * w, r.getY() + head, w, r.getHeight() - head - 4);
@@ -784,6 +1467,16 @@ private:
         equalise ({ &chRate, &chDepth, &chDelay, &chMix, &flRate, &flDepth, &flManual, &flFb, &flMix, &dlTime, &dlDiv, &dlFb, &dlTone, &dlMix, &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix });
         Page* pages[3] = { &zonesPage, &matrixPage, &arpPage };
         for (auto* pg : pages) pg->setBounds (0, 0, kW, kH);
+        settings.setBounds (0, 0, kW, kH); browser.setBounds (0, 0, kW, kH);
+        // the keyboard, folded out under the panel
+        keys.setVisible (kbOpen);
+        if (kbOpen) {
+            const int kx = 24, kwid = kW - 48;
+            keys.setBounds (kx, kH + 6, kwid, kKb - 22);
+            content.keyBed = keys.getBounds();
+        } else content.keyBed = {};
+        vol.tag = obm::stageName ((int) proc.apvts.getRawParameterValue ("volstage")->load());
+        master.tag = obm::stageName ((int) proc.apvts.getRawParameterValue ("mststage")->load());
         updateVisibility();
         content.repaint();
     }
@@ -801,17 +1494,28 @@ private:
         Page* pages[3] = { &zonesPage, &matrixPage, &arpPage };
         openPage = i;
         for (int k = 0; k < 3; ++k) { pages[k]->setVisible (k == i); pageKey[k].setToggleState (k == i, dontSendNotification); }
-        if (i >= 0) { pages[i]->toFront (false); for (int k = 0; k < 3; ++k) pageKey[k].toFront (false); showSettings (false); }
+        if (i >= 0) { pages[i]->toFront (false); for (int k = 0; k < 3; ++k) pageKey[k].toFront (false); showSettings (false); showBrowser (false); }
     }
-    void showSettings (bool on) { settings.setVisible (on); settingsKey.setToggleState (on, dontSendNotification); if (on) { showPage (-1); settings.refresh(); settings.toFront (true); } }
+    void showSettings (bool on)
+    {
+        settings.setVisible (on); settingsKey.setToggleState (on, dontSendNotification);
+        if (on) { showPage (-1); showBrowser (false); settings.refresh(); settings.toFront (true); settingsKey.toFront (false); }
+    }
+    void showBrowser (bool on)
+    {
+        browser.setVisible (on);
+        if (on) { showPage (-1); showSettings (false); browser.showCurrent(); browser.toFront (true); for (auto* c : std::initializer_list<Component*> { &display, &prevKey, &nextKey }) c->toFront (false); }
+    }
     void repaintAll() { layout(); content.repaint(); for (auto* c : content.getChildren()) c->repaint(); repaint(); }
-    void setScale (float s) { s = jlimit (0.6f, 2.0f, std::round (s * 10.0f) / 10.0f); setSize ((int) std::round (kW * s), (int) std::round (kH * s)); }
+    void setScale (float s) { s = jlimit (0.6f, 2.0f, std::round (s * 10.0f) / 10.0f); setSize ((int) std::round (kW * s), (int) std::round (contentH() * s)); }
     void timerCallback() override
     {
         const bool fl = (int) proc.apvts.getRawParameterValue ("fxmodtype")->load() == 1, sy = proc.apvts.getRawParameterValue ("dlsync")->load() > 0.5f;
         if (fl != shownFl || sy != shownSync) updateVisibility();
         const String pn = proc.presetName.isEmpty() ? "PRESETS" : proc.presetName;
-        if (presets.getTextWhenNothingSelected() != pn) { presets.setTextWhenNothingSelected (pn); presets.repaint(); }
+        if (display.text != pn) { display.text = pn; display.repaint(); if (browser.isVisible()) browser.repaint(); }
+        const int vs = (int) proc.apvts.getRawParameterValue ("volstage")->load(), ms = (int) proc.apvts.getRawParameterValue ("mststage")->load();
+        if (vs != shownVs || ms != shownMs) { shownVs = vs; shownMs = ms; vol.tag = obm::stageName (vs); master.tag = obm::stageName (ms); vol.repaint(); master.repaint(); }
         if (zonesPage.isVisible()) {
             bool any = false;
             for (int v = 0; v < obm::kVoices; ++v) { const float a = proc.activity[v].load(); if (std::abs (a - zonesPage.lights[v]) > 0.01f) { zonesPage.lights[v] = a; any = true; } }
@@ -823,16 +1527,18 @@ private:
     OBProcessor& proc;
     BoxLnF lnf;
     Attach at;
-    Word pageKey[3], settingsKey, zoomOut, zoomIn, zoomPct;
-    Box presets, mode, modWave, caps, fxType;
-    Knob oRange[3], oTune[3], oPw[3], oLvl[3], noise, cut, emph, contour, ktrk, fEnv[4], aEnv[4], glide, modmix, modspeed, modamt, vel, vol, bend, drift, spread, master;
+    Word pageKey[3], settingsKey, zoomOut, zoomIn, zoomPct, prevKey, nextKey, keysKey;
+    Box mode, modWave, caps, fxType, rvType;
+    ProgramDisplay display;
+    Knob oRange[3], oTune[3], oPw[3], oLvl[3], noise, cut, emph, contour, ktrk, fEnv[4], aEnv[4], glide, modmix, modspeed, modamt, vel, bend, drift, spread;
+    StageKnob vol, master;
     Knob chRate, chDepth, chDelay, chMix, flRate, flDepth, flManual, flFb, flMix, dlTime, dlDiv, dlFb, dlTone, dlMix, rvDecay, rvSize, rvPre, rvDamp, rvMix;
     Word oSaw[3], oTri[3], oPul[3], sync, o3kb, o3lo, pink, glon, oscmod, filtmod, fxOn[3], dlSync, dlPing;
     ZonesPage zonesPage; MatrixPage matrixPage; ArpPage arpPage;
-    SettingsPage settings;
+    SettingsPage settings; Browser browser; Keys keys; EyeDropper dropper;
     std::unique_ptr<TooltipWindow> tooltips;
     float scale = 1.0f;
-    int openPage = -1, shownCounts = -1;
+    int openPage = -1, shownCounts = -1, shownVs = -1, shownMs = -1; bool kbOpen = false;
     bool shownFl = false, shownSync = false;
 };
 
