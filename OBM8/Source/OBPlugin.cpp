@@ -9,11 +9,19 @@
 
 // every text in the plugin is drawn this much larger than its nominal size (then times TEXT SIZE in the settings)
 static constexpr float kTextBoost = 1.3f;
+// the fonts, like the textures, belong to JUCE's lifetime (released while JUCE shuts down, not when the host
+// unloads the plugin)
+struct UiFonts : public DeletedAtShutdown
+{
+    Typeface::Ptr r = Typeface::createSystemTypefaceFor (flexfonts::InterRegular, (size_t) flexfonts::InterRegularSize);
+    Typeface::Ptr s = Typeface::createSystemTypefaceFor (flexfonts::InterSemiBold, (size_t) flexfonts::InterSemiBoldSize);
+    Typeface::Ptr b = Typeface::createSystemTypefaceFor (flexfonts::InterBold, (size_t) flexfonts::InterBoldSize);
+    ~UiFonts() override { clearSingletonInstance(); }
+    JUCE_DECLARE_SINGLETON_INLINE (UiFonts, false)
+};
 static Font uiFont (float h, int weight)        // 0 regular, 1 semibold, 2 bold
 {
-    static Typeface::Ptr r = Typeface::createSystemTypefaceFor (flexfonts::InterRegular, (size_t) flexfonts::InterRegularSize);
-    static Typeface::Ptr s = Typeface::createSystemTypefaceFor (flexfonts::InterSemiBold, (size_t) flexfonts::InterSemiBoldSize);
-    static Typeface::Ptr b = Typeface::createSystemTypefaceFor (flexfonts::InterBold, (size_t) flexfonts::InterBoldSize);
+    auto* f = UiFonts::getInstance(); auto& r = f->r; auto& s = f->s; auto& b = f->b;
     return Font (FontOptions (weight == 2 ? b : weight == 1 ? s : r).withHeight (h * Look::get().textScale * kTextBoost).withKerningFactor (weight == 2 ? 0.06f : 0.0f));
 }
 
@@ -814,8 +822,10 @@ public:
         resetLook.setButtonText ("RESET TO THEME"); addChildComponent (resetLook);
         resetLook.onClick = [this] { const int b = Look::builtinNames().indexOf (Look::get().theme); if (b >= 0) Look::get().applyBuiltin (b); else Look::get().loadUserTheme (Look::get().theme); Look::get().save(); lookChanged (true); };
         // HARDWARE and EFFECTS: the parameters themselves
-        const char* hw[8] = { "hwfilt", "hwfcap", "hwpairs", "hwvco", "caps", "volstage", "mststage", "osq" };
-        for (int i = 0; i < 8; ++i) { addChildComponent (hwBox[i]); at.box (hwBox[i], hw[i]); }
+        // the third box is the matching of the chosen filter's active parts: ladder pairs, Curtis chips or SEM OTAs
+        const char* hw[10] = { "hwfilt", "hwfcap", "hwpairs", "hwvco", "caps", "volstage", "mststage", "osq", "hwcem", "hwota" };
+        for (int i = 0; i < 10; ++i) { addChildComponent (hwBox[i]); at.box (hwBox[i], hw[i]); }
+        hwBox[0].onChange = [this] { updateMatch(); };
         const char* fx[3] = { "rvtype", "bbdbw", "bbdnoise" };
         for (int i = 0; i < 3; ++i) { addChildComponent (fxBox[i]); at.box (fxBox[i], fx[i]); }
         selectSurface (0);
@@ -836,6 +846,7 @@ public:
         for (auto* ch : lookChips) ch->setVisible (lk);
         textSize.setVisible (lk); resetLook.setVisible (lk);
         for (auto& b : hwBox) b.setVisible (hw);
+        shownFt = -1; updateMatch();
         for (auto& b : fxBox) b.setVisible (fx);
         refresh();
         repaint();
@@ -848,6 +859,15 @@ public:
         updateKeys(); repaint();
     }
     void openTab (int t) { showTab (jlimit (0, 3, t)); }
+    int filterType() const { return (int) proc.apvts.getRawParameterValue ("hwfilt")->load(); }
+    // only the matching that belongs to the chosen filter is shown
+    void updateMatch()
+    {
+        const int ft = filterType(); if (ft == shownFt && tab == 2) return;
+        shownFt = ft; const bool hw = tab == 2;
+        hwBox[2].setVisible (hw && ft == obm::FtLadder); hwBox[8].setVisible (hw && ft == obm::FtCem); hwBox[9].setVisible (hw && ft == obm::FtSem);
+        repaint();
+    }
     void paintExtra (Graphics& g) override
     {
         const auto& L = Look::get();
@@ -869,20 +889,27 @@ public:
             g.setFont (uiFont (11.5f, 1)); g.drawFittedText ("The text colours of the theme in use. Surfaces (panel, sections, knobs, buttons, menus, screen, keys) are edited in THEMES.",
                                                          Rectangle<int> (box.getX() + 540, box.getY() + 92, 440, 60), Justification::topLeft, 3);
         } else if (tab == 2) {
+            const int ft = filterType();
             static const char* hn[8] = { "FILTER CIRCUIT", "FILTER CAPACITORS", "LADDER TRANSISTORS", "OSCILLATOR CIRCUIT", "COUPLING CAPACITORS", "VOLUME STAGE", "MASTER STAGE", "OVERSAMPLING" };
             static const char* hd[8] = {
-                "CEM3372: the Matrix-12's 4-pole OTA filter and its 15 modes. Transistor ladder: the Minimoog's 24 dB filter, softer and losing more bass with emphasis. CA3080 2-pole: the SEM / 8-Voice state-variable filter, 12 dB, it never self-oscillates. All three equally loud.",
+                "CEM3372: the Matrix-12's 4-pole OTA filter and its 15 modes. Transistor ladder: the Minimoog's 24 dB filter. CA3080 2-pole: the SEM / 8-Voice state-variable filter, 12 dB, it never self-oscillates. In all three the active parts curve as in the chips: hotter signals round the edges and hold the resonance back. All three equally loud.",
                 "The four filter capacitors of each voice card. Polystyrene: 1 % tolerance, the tightest peak. Polycarbonate: 2.5 %. Polyester (the tropical fish of the period): 5 % and more loss - the stages spread a little, the peak a little softer.",
                 "For the ladder. Early: all five transistor pairs matched. Late: only the top and bottom pairs matched - the middle stages offset a little, more even harmonics.",
                 "CEM3374 (Matrix-12) and CEM3340 (Memorymoog): chip cores, clean and stable. Discrete Minimoog: the saw slightly curved, round triangle tops, pulses that sag, more drift. Discrete SEM: in between.",
                 "In the voice outputs, the summing bus and the output. Black Gate: the cleanest. 70s electrolytic, 80s tantalum and polyester film: the corner, the slight smear and the trace of distortion of each.",
                 "Also a right click on VOLUME. The stage the VOLUME knob drives: the summing bus. Op-amp: the original, soft only when driven. Transformer: iron, thicker lows. Tube: a triode, even harmonics. Clean: no colour.",
                 "Also a right click on MASTER. After MASTER: clean (as before), or an op-amp, transformer or tube stage that MASTER drives.",
-                "The voices run at 2x, 4x or 8x the host rate: higher is cleaner in the very top (sync, fast modulation, high notes). 4x takes about 1.8 times the CPU of 2x, 8x about 3.4 times." };
+                "The voices run at 2x, 4x or 8x the host rate: higher is cleaner in the very top (sync, fast modulation, high notes played hot). 4x takes about 1.8 times the CPU of 2x, 8x about 3.4 times." };
+            static const char* mn[3] = { "CURTIS CHIP MATCHING", "LADDER TRANSISTORS", "SEM OTA MATCHING" };
+            static const char* md[3] = {
+                "For the CEM3372. Calibrated: the voice cards' chips matched and trimmed - every voice's filter alike. Stock: the spread of the chips as they came. Uncalibrated: aged chips never re-trimmed - each voice's cutoff, emphasis and offsets drift apart, a looser ensemble with a trace of even harmonics.",
+                "For the ladder. Early: all five transistor pairs matched. Late: only the top and bottom pairs matched - the middle stages offset a little, more even harmonics.",
+                "For the SEM. Matched: the two CA3080s of each card chosen as a pair. Unmatched: as they came - the two integrators differ, so peak and notch sit a little differently on each card, and their offsets add a trace of even harmonics." };
             for (int i = 0; i < 8; ++i) {
-                g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (hn[i], { hwBox[i].getX(), hwBox[i].getY() - 20, 300, 18 });
-                g.setFont (uiFont (10.0f, 1)); g.setColour (L.text.withAlpha (0.85f));
-                g.drawFittedText (hd[i], Rectangle<int> (hwBox[i].getRight() + 14, hwBox[i].getY() - 20, 350, 96), Justification::topLeft, 6, 1.0f);
+                const bool match = i == 2;
+                g.setFont (uiFont (11.0f, 2)); g.setColour (L.dim); lab (match ? mn[jlimit (0, 2, ft)] : hn[i], { hwBox[i].getX(), hwBox[i].getY() - 22, 400, 18 });
+                g.setFont (uiFont (11.0f, 1)); g.setColour (L.text.withAlpha (0.9f));
+                g.drawFittedText (match ? md[jlimit (0, 2, ft)] : hd[i], Rectangle<int> (hwBox[i].getRight() + 14, hwBox[i].getY() - 22, 352, 110), Justification::topLeft, 7, 1.0f);
             }
         } else {
             static const char* fn[3] = { "REVERB TYPE", "BBD FILTERS", "BBD HISS" };
@@ -926,7 +953,8 @@ public:
         int li = 0; for (auto* ch : lookChips) { ch->setBounds (x0 + 4 + (li / 5) * 250, y0 + 34 + (li % 5) * 40, 40, 26); ++li; }
         textSize.setBounds (x0 + 4, y0 + 270, 300, 22); resetLook.setBounds (x0 + 4, y0 + 320, 130, 24);
         // HARDWARE: two columns
-        for (int i = 0; i < 8; ++i) hwBox[i].setBounds (x0 + 4 + (i / 4) * 650, y0 + 38 + (i % 4) * 110, 270, 28);
+        for (int i = 0; i < 8; ++i) hwBox[i].setBounds (x0 + 4 + (i / 4) * 650, y0 + 38 + (i % 4) * 116, 270, 28);
+        hwBox[8].setBounds (hwBox[2].getBounds()); hwBox[9].setBounds (hwBox[2].getBounds());
         for (int i = 0; i < 3; ++i) fxBox[i].setBounds (x0 + 4, y0 + 38 + i * 110, 270, 28);
         // the X stays on top
         for (auto* c : getChildren()) if (dynamic_cast<CloseX*> (c) != nullptr) c->toFront (false);
@@ -936,7 +964,7 @@ private:
     Word tabKey[4], saveTheme, delTheme, eyeKey, surfKey[kSurfaces], resetLook;
     ThemeList themes; GradientBar bar; ColourChip stopChip; Knob angle, amount; Box material; SurfacePreview preview;
     OwnedArray<ColourChip> palette, recent, lookChips;
-    Slider textSize; Box hwBox[8], fxBox[3];
+    Slider textSize; Box hwBox[10], fxBox[3]; int shownFt = -1;
     void selectSurface (int i)
     {
         for (int k = 0; k < kSurfaces; ++k) surfKey[k].setToggleState (k == i, dontSendNotification);
@@ -1188,6 +1216,7 @@ public:
     explicit OBEditor (OBProcessor& p) : AudioProcessorEditor (p), proc (p), at (p.apvts), zonesPage (p), matrixPage (p), arpPage (p),
                                          settings (p), browser (p), keys (p.keyState)
     {
+        ++openEditors();
         setLookAndFeel (&lnf);
         addAndMakeVisible (content);
         // header
@@ -1302,7 +1331,12 @@ public:
         display.text = proc.presetName.isEmpty() ? String ("PRESETS") : proc.presetName;
         startTimerHz (30);
     }
-    ~OBEditor() override { at.clear(); setLookAndFeel (nullptr); }
+    ~OBEditor() override
+    {
+        at.clear(); setLookAndFeel (nullptr);
+        if (--openEditors() == 0) tex::releaseAll();      // the last window: give the textures back while JUCE is alive
+    }
+    static int& openEditors() { static int n = 0; return n; }
 
     // for pictures: page 0-2 the pages, 3 settings, 4 presets, 5 the keyboard, 6-9 settings tabs; theme: a built-in theme
     void openForShot (int i, int theme = -1)
@@ -1515,6 +1549,7 @@ private:
     {
         const bool fl = (int) proc.apvts.getRawParameterValue ("fxmodtype")->load() == 1, sy = proc.apvts.getRawParameterValue ("dlsync")->load() > 0.5f;
         if (fl != shownFl || sy != shownSync) updateVisibility();
+        if (settings.isVisible()) settings.updateMatch();
         if (proc.lookSerial.load() != shownLook) {          // a preset of yours brought its theme
             shownLook = proc.lookSerial.load();
             if (Look::get().fromLine (proc.pendingLook)) { lnf.refresh(); settings.refresh(); repaintAll(); }

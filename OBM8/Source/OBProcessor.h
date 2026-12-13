@@ -17,7 +17,7 @@ using namespace juce;
     X(fxmodon) X(fxmodtype) X(chrate) X(chdepth) X(chdelay) X(chmix) X(flrate) X(fldepth) X(flmanual) X(flfb) X(flmix) \
     X(dlon) X(dlsync) X(dlping) X(dltime) X(dldiv) X(dlfb) X(dltone) X(dlmix) X(rvon) X(rvdecay) X(rvsize) X(rvpre) X(rvdamp) X(rvmix) \
     X(spread) X(caps) X(master) X(arpon) X(arphold) X(arpmode) X(arpoct) X(arprate) X(arpgate) X(arpswing) \
-    X(osq) X(hwfilt) X(hwfcap) X(hwpairs) X(hwvco) X(volstage) X(mststage) X(bbdnoise) X(bbdbw) X(rvtype)
+    X(osq) X(hwfilt) X(hwfcap) X(hwpairs) X(hwcem) X(hwota) X(hwvco) X(volstage) X(mststage) X(bbdnoise) X(bbdbw) X(rvtype)
 enum PIdx {
 #define X(n) P_##n,
     OB_PARAMS
@@ -144,6 +144,10 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
     for (int t = 0; t < obm::kRevTypes; ++t) rt.add (obm::revName (t));
     chc ("hwfilt", "Filter Circuit", hf, 0); chc ("hwfcap", "Filter Capacitors", hc, 0);
     chc ("hwpairs", "Ladder Transistors", hp, 0); chc ("hwvco", "Oscillator Circuit", hv, 0);
+    StringArray hcm, hot;
+    for (int t = 0; t < obm::kCemMatch; ++t) hcm.add (obm::cemMatchName (t));
+    for (int t = 0; t < obm::kOtaMatch; ++t) hot.add (obm::otaMatchName (t));
+    chc ("hwcem", "Curtis Chip Matching", hcm, obm::CmStock); chc ("hwota", "SEM OTA Matching", hot, obm::OmMatched);
     chc ("volstage", "Volume Stage", stg, obm::StOpAmp); chc ("mststage", "Master Stage", stg, obm::StClean);
     chc ("bbdnoise", "BBD Hiss", { "OFF", "ON" }, 0); chc ("bbdbw", "BBD Filters", { "VINTAGE 8 kHz", "WIDE 12 kHz" }, 0);
     chc ("rvtype", "Reverb Type", rt, obm::RvHall);
@@ -247,7 +251,7 @@ public:
             osArr[i] = std::make_unique<dsp::Oversampling<float>> (2, (size_t) (i + 1), dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true);
             osArr[i]->initProcessing ((size_t) block);
         }
-        for (auto& v : voices) { v.flt.reset(); v.fenv.kill(); v.aenv.kill(); v.note = -1; v.zone = -1; v.capS = 0; }
+        for (auto& v : voices) { v.flt.reset(); v.inLp.reset(); v.fenv.kill(); v.aenv.kill(); v.note = -1; v.zone = -1; v.capS = 0; }
         osIdx = -1; hwKey = -1; volSt = mstSt = -1;
         applyOversampling (jlimit (0, 2, (int) G (P_osq)));
         setLatencySamples (pendingLatency.load());
@@ -265,7 +269,7 @@ public:
     {
         osIdx = idx; osF = 1 << (idx + 1); os = osArr[idx].get(); os->reset();
         hwKey = -1; applyHardware();
-        for (auto& v : voices) { v.flt.reset(); v.capS = 0; v.tickLeft = -1; }
+        for (auto& v : voices) { v.flt.reset(); v.inLp.reset(); v.capS = 0; v.tickLeft = -1; }
         capType = -1; volSt = -1;
         pendingLatency.store ((int) std::round (os->getLatencyInSamples()));
         triggerAsyncUpdate();
@@ -291,7 +295,8 @@ public:
     void applyHardware()
     {
         obm::Hardware h; h.filter = (int) G (P_hwfilt); h.fcaps = (int) G (P_hwfcap); h.ladder = (int) G (P_hwpairs); h.vco = (int) G (P_hwvco);
-        const int key = h.filter + 4 * h.fcaps + 16 * h.ladder + 64 * h.vco;
+        h.cem = (int) G (P_hwcem); h.ota = (int) G (P_hwota);
+        const int key = h.filter + 4 * h.fcaps + 16 * h.ladder + 64 * h.vco + 256 * h.cem + 1024 * h.ota;
         if (key == hwKey) return;
         const bool typeChanged = hwKey < 0 || (hwKey & 3) != h.filter;
         hwKey = key;

@@ -310,7 +310,18 @@ inline void material (Image& img, const Surface& s, uint32 seed, float sc)
     }
 }
 struct Entry { int w, h, ver; float sc; Image img; };
-inline std::vector<Entry>& cache (int s) { static std::vector<Entry> c[kSurfaces]; return c[jlimit (0, kSurfaces - 1, s)]; }
+// The textures are graphics-card images (Direct2D on Windows). They must never outlive JUCE: a static holding them
+// is destroyed only when the host unloads the plugin, after JUCE has shut its graphics down, and releasing them
+// then can hang the host (removing the plugin froze Studio One). So they live in a JUCE singleton that JUCE deletes
+// while it shuts down, and the editor empties it when the last window closes.
+struct Store : public DeletedAtShutdown
+{
+    std::vector<Entry> c[kSurfaces];
+    ~Store() override { clearSingletonInstance(); }
+    JUCE_DECLARE_SINGLETON_INLINE (Store, false)
+};
+inline std::vector<Entry>& cache (int s) { return Store::getInstance()->c[jlimit (0, kSurfaces - 1, s)]; }
+inline void releaseAll() { if (auto* st = Store::getInstanceWithoutCreating()) for (auto& v : st->c) v.clear(); }
 // the texture of surface s for an area of w x h (logical pixels)
 inline const Image& get (int s, int w, int h)
 {
