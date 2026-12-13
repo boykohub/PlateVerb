@@ -82,24 +82,32 @@ inline const float* networkMix (int m)
 }
 
 // ------------------------------------------------------------------ CEM3372 low-pass core
-// Four OTA one-pole cells (zero-delay feedback), voltage-controlled resonance from the fourth cell to the input,
-// the input differential pair soft-limiting, each later cell bending a little. Runs at 4x, in float.
+// Four OTA one-pole cells (zero-delay feedback), voltage-controlled resonance from the fourth cell to the input.
+// Runs at the voice rate (4x), in double: in float the cells lost precision at low cutoffs (a fine grain on the sound).
+// As in the OBM-32's CEM3372:
+//  - the resonance loop limits itself softly (the feedback path saturates), so a high resonance stays round and
+//    never stands out above the note as a thin, glassy whistle;
+//  - the input pair's soft curve is driven by the lower band only, so it rounds the sound without folding the top
+//    back down as grit;
+//  - the later cells bend smoothly (no hard corner where the old curve was clamped).
 struct Cem3372
 {
-    float s[4] {}, y[5] {};
-    void reset() { for (auto& v : s) v = 0; for (auto& v : y) v = 0; }
-    static inline float sat (float x) { x = std::clamp (x, -3.0f, 3.0f); const float x2 = x * x; return x * (27.0f + x2) / (27.0f + 9.0f * x2); }
-    static inline float bend (float x) { x = std::clamp (x, -1.25f, 1.25f); const float x2 = x * x; return x * (0.99938509f + x2 * (-0.29012111f + x2 * (0.08146547f - 0.01299419f * x2))); }
-    inline float process (float x, float G, float ig, float k, float id, const float* c)
+    double s[4] {}, y[5] {}, uLo = 0, aLo = 0.08, lv = 0.9;
+    void reset() { for (auto& v : s) v = 0; for (auto& v : y) v = 0; uLo = 0; }
+    static inline double lim (double v, double L) { return L * ftanh (v / L); }
+    inline double process (double x, double G, double ig, double k, double id, const float* c)
     {
-        const float G2 = G * G;
-        const float S = (s[0] * G2 * G + s[1] * G2 + s[2] * G + s[3]) * ig;
-        const float u = sat ((x - k * S) * id);
+        const double G2 = G * G, Gp = G2 * G2;
+        const double S = (s[0] * G2 * G + s[1] * G2 + s[2] * G + s[3]) * ig;
+        const double y4 = Gp * (x - k * S) * id + S;                  // the linear answer for the fourth cell
+        const double uL = x - k * lim (y4, lv);
+        uLo += (uL - uLo) * aLo;
+        const double u = uL + (ftanh (uLo) - uLo);
         y[0] = u;
-        float in = u;
+        double in = u;
         for (int i = 0; i < 4; ++i) {
-            const float v = ((i ? bend (in) : in) - s[i]) * G;
-            const float o = v + s[i]; s[i] = o + v; y[i + 1] = o; in = o;
+            const double v = ((i ? ftanh (in * 0.8) * 1.25 : in) - s[i]) * G;
+            const double o = v + s[i]; s[i] = o + v; y[i + 1] = o; in = o;
         }
         return c[0] * y[0] + c[1] * y[1] + c[2] * y[2] + c[3] * y[3] + c[4] * y[4];
     }
@@ -252,9 +260,10 @@ struct Voice
     // smoothed analog control values (after the RC network)
     double cP1 = 60, cP2 = 60, cPw1 = .5, cPw2 = .5, cV1 = 1, cV2 = 1, cF = 60, cR = 0, cA1 = 1, cA2 = 0, cFm = 0;
     double mid[11] {};   // first RC stage of the two-stage control smoothing
+    double prevT[11] {}; // the voice processor's previous values (each new one is approached in a straight line)
     double tP1 = 60, tP2 = 60, tPw1 = .5, tPw2 = .5, tV1 = 1, tV2 = 1, tF = 60, tR = 0, tA1 = 1, tA2 = 0, tFm = 0;
     // audio state
-    m12dsp::Osc o1, o2; Cem3372 flt; Rng rng; double capS = 0, vcaState = 0, inCap = 0, pre1 = 0, pre2 = 0, preA = 0.5;
+    m12dsp::Osc o1, o2; Cem3372 flt; Adaa vcaSat; Rng rng; double capS = 0, vcaState = 0, inCap = 0, pre1 = 0, pre2 = 0, preA = 0.5;
     double drift[2] {}, driftT[2] {}, driftM[2] {}, offs[3] {}, driftClock = 0; int driftCount = 0;
     double cardOff[4] {}, para = 0, paraA = 0.5;   // this voice card's own tolerances; the filter's extra pole
     int inner = 0; double dt1 = 0, dt2 = 0, dInc1 = 0, dInc2 = 0, G = .1, GInc = 0, ig = .9, igInc = 0, id = 1, idInc = 0, k = 0;
@@ -293,7 +302,7 @@ struct Voice
         }
         if (! wasActive) {
             silent = false; silentCount = 0; ctlClock = 1e9;        // control step at once
-            lagInit = false; flt.reset(); capS = 0; inCap = 0; inner = 0; first = true; primeCap = true;
+            lagInit = false; flt.reset(); vcaSat.reset(); capS = 0; inCap = 0; inner = 0; first = true; primeCap = true;
         }
     }
     void release (float rv)
@@ -462,10 +471,11 @@ struct Voice
         const double ctlDt = g.ctlPeriod;
         const double vcaDrive = g.vcaType == 1 ? 0.9 : 0.4;
         preA = 1.0 - std::exp (-2.0 * kPi * std::min ((double) M12_PRE_LP, 0.45 * g.fs) / g.fs); capIn = 1.0 - std::exp (-2.0 * kPi * 12.0 / g.fs); capOut = 1.0 - std::exp (-2.0 * kPi * 8.0 / g.fs);
+        flt.aLo = 1.0 - std::exp (-2.0 * kPi * 2500.0 / g.fs);
         for (int i = 0; i < n; ++i) {
             // the voice processor: a new set of values every ctlPeriod
             ctlClock += 1.0 / g.fs;
-            if (ctlClock >= ctlDt) { ctlClock = 0; control (p, c, g, ctlDt); if (first) { cP1 = tP1; cP2 = tP2; cPw1 = tPw1; cPw2 = tPw2; cV1 = tV1; cV2 = tV2; cF = tF; cR = tR; cA1 = tA1; cA2 = tA2; cFm = tFm; const double v0[11] { cP1, cP2, cPw1, cPw2, cV1, cV2, cF, cR, cA1, cA2, cFm }; for (int q = 0; q < 11; ++q) mid[q] = v0[q]; } }
+            if (ctlClock >= ctlDt) { ctlClock = 0; { const double t0[11] { tP1, tP2, tPw1, tPw2, tV1, tV2, tF, tR, tA1, tA2, tFm }; for (int q = 0; q < 11; ++q) prevT[q] = t0[q]; } control (p, c, g, ctlDt); if (first) { { const double t1[11] { tP1, tP2, tPw1, tPw2, tV1, tV2, tF, tR, tA1, tA2, tFm }; for (int q = 0; q < 11; ++q) prevT[q] = t1[q]; } cP1 = tP1; cP2 = tP2; cPw1 = tPw1; cPw2 = tPw2; cV1 = tV1; cV2 = tV2; cF = tF; cR = tR; cA1 = tA1; cA2 = tA2; cFm = tFm; const double v0[11] { cP1, cP2, cPw1, cPw2, cV1, cV2, cF, cR, cA1, cA2, cFm }; for (int q = 0; q < 11; ++q) mid[q] = v0[q]; } }
             // RC smoothing and the exponential converters, every 16 samples
             if (inner <= 0) {
                 inner = 16;
@@ -473,7 +483,11 @@ struct Voice
                 // 100 Hz sidebands (a faint buzz on high notes) while the timing stays the hardware's
                 const double a = 1.0 - std::exp (-16.0 / (g.fs * g.rcTau * 0.6));
                 int si = 0;
-                auto sm = [a, &si, this] (double& cur, double tgt) { double& m = mid[si++]; m += (tgt - m) * a; cur += (m - cur) * a; };
+                // each new value of the voice processor is reached by a straight line over its 10 ms period, not in
+                // one step: a sweep is a smooth curve instead of a staircase of 100 small jumps per second, which a
+                // resonant filter turned into a grainy, buzzing, digital-sounding edge
+                const double fr = std::min (1.0, ctlClock / ctlDt);
+                auto sm = [a, &si, fr, this] (double& cur, double tgt) { const double tg = prevT[si] + (tgt - prevT[si]) * fr; double& m = mid[si++]; m += (tg - m) * a; cur += (m - cur) * a; };
                 sm (cP1, tP1); sm (cP2, tP2); sm (cPw1, tPw1); sm (cPw2, tPw2); sm (cV1, tV1); sm (cV2, tV2);
                 sm (cF, tF); sm (cR, tR); sm (cA1, tA1); sm (cA2, tA2); sm (cFm, tFm);
                 // slow, smooth thermal wander of each VCO (two RC stages, ~0.25 Hz). Run here, every 16 samples, and not
@@ -518,7 +532,7 @@ struct Voice
                     double xq = (v1 * q1 + v2 * q2) * 0.55;
                     pre1 += (xq - pre1) * preA; pre2 += (pre1 - pre2) * preA; xq = pre2;
                     inCap += (xq - inCap) * capIn; xq -= inCap;
-                    flt.process ((float) (xq * M12_FLT_IN), (float) G, (float) ig, (float) k, (float) id, mix);
+                    flt.process (xq * M12_FLT_IN, G, ig, k, id, mix);
                 }
             }
             dt1 += dInc1; dt2 += dInc2; G += GInc; ig += igInc; id += idInc; this->a += aInc;
@@ -542,11 +556,11 @@ struct Voice
                 const double gg = std::min (G / (1 - G) * std::exp2 (fmd * 4.0 * tri2), 8.0);
                 igm = 1 / (1 + gg); Gm = gg * igm; const double G2 = Gm * Gm; idm = 1 / (1 + k * G2 * G2);
             }
-            double y = (1.0 / M12_FLT_IN) * flt.process ((float) (x * M12_FLT_IN), (float) Gm, (float) igm, (float) k, (float) idm, mix);
+            double y = (1.0 / M12_FLT_IN) * flt.process (x * M12_FLT_IN, Gm, igm, k, idm, mix);
             para += (y - para) * paraA; y = para;
             // VCA 1 (in the CEM3372) and VCA 2: OTA soft at high level; ECO 601 lowered the final VCA's distortion
             double v = y * this->a;
-            v = ftanh (v * vcaDrive + M12_VCA_ASYM * v * v) / vcaDrive;
+            v = vcaSat (v * vcaDrive + M12_VCA_ASYM * v * v) / vcaDrive;      // anti-aliased curve
             capS += (v - capS) * capOut;                  // output coupling
             v -= capS;
             const double lv = v * level * (1.0 + g.card * 0.08 * cardOff[2]);      // voice card: output level trim
