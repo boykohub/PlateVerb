@@ -12,7 +12,7 @@ struct Preset { const char* category; const char* name; const char* values; };
 // shared effect settings
 #define FX_CH(m)   " fxmodon=1 fxmodtype=0 chrate=0.6 chdepth=55 chdelay=7 chmix=" #m
 #define FX_DL(d, f, m) " dlon=1 dlsync=1 dldiv=" #d " dlfb=" #f " dltone=5000 dlmix=" #m
-#define FX_RV(t, m) " rvon=1 rvdecay=" #t " rvsize=100 rvpre=20 rvdamp=7000 rvmix=" #m
+#define FX_RV(t, m) " rvon=1 rvdecay=" #t " rvpre=20 rvmix=" #m
 
 inline const std::vector<Preset>& list()
 {

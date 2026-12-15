@@ -3,7 +3,7 @@
 // (triangle, saw and pulse in any combination, VCO 2 sync), the Xpander / Matrix-12 15-mode filter (4 one-pole OTA
 // stages, resonance feedback, modes by mixing the stage outputs), analog drift, the voice VCA and output coupling,
 // the summing bus and the output stage with a choice of capacitors. A 16-slot modulation matrix, two LFOs per voice.
-// Effects: chorus / flanger, delay, reverb (the 480L programs).
+// Effects: chorus / flanger and delay (the reverb, impulse responses and its EQ, is in OBReverb.h).
 #pragma once
 #include <cmath>
 #include <cstdint>
@@ -12,7 +12,6 @@
 #include <vector>
 #include <memory>
 #include "Engine.h"        // Flexiverb building blocks: pv::Line, pv::Transformer
-#include "L480Dsp.h"      // the 480L programs, for the reverb
 
 namespace obm {
 
@@ -210,6 +209,7 @@ inline double secT (double a)              // tanh (a) / a, from the Pade tanh (
     const double z = x * x;
     return (27.0 + z) / (27.0 + 9.0 * z);
 }
+inline int weightMode = 3;          // for measuring only: 1 the input stage's curve, 2 the stage bends
 struct VFilter
 {
     double s[4] {}, y[5] {}, sv1 = 0, sv2 = 0;
@@ -217,12 +217,24 @@ struct VFilter
     double fbDrive = 1.1;                                             // the resonance VCA's curve
     double m[4] { 1, 1, 1, 1 }, b[4] {}, gm[4] { 1, 1, 1, 1 };       // this card's stage spread, offsets and pair gains
     double drive = 1.0;
+    bool bend = true;                  // CEM: the stages' output buffers bend
+    double uLo = 0, uLoP = 0, aLo = 0.15, inAmt = 1.0; Adaa inCurve;   // the input stage's curve, from the lower band
     int type = FtCem;
-    void reset() { for (auto& x : s) x = 0; for (auto& x : y) x = 0; for (auto& x : v) x = 0; for (auto& x : vy) x = 0; sv1 = sv2 = hpL = bpL = yF = 0; }
+    void reset() { for (auto& x : s) x = 0; for (auto& x : y) x = 0; for (auto& x : v) x = 0; for (auto& x : vy) x = 0; sv1 = sv2 = hpL = bpL = yF = 0; uLo = uLoP = 0; inCurve.reset(); }
+    // the input stage: input and fed-back signal sum into the first stage, whose curve is driven by their lower band
+    // (the weight and growl of the low and middle range - the top stays with the stages, so no grit). Anti-aliased.
+    inline double inputStage (double x, double k)
+    {
+        if (inAmt <= 0.0 || ! (weightMode & 1)) return x;
+        uLo += (x - k * secT (fbDrive * yF) * yF - uLo) * aLo;
+        const double c = inCurve (uLo) - 0.5 * (uLo + uLoP); uLoP = uLo;
+        return x + inAmt * c;
+    }
     int passes = 1;                    // one linear solve per sample with the secants (a second refining pass can period-double when driven hard)
     inline double process (double x, double g, double k, const float* c)
     {
         if (type == FtLadder) return ladder (x, g, k, c);
+        x = inputStage (x, k);
         // stage i: y = s + g T (x_i - y + b), T the OTA's secant at the estimated difference -> y = G (x_i + b) + (1 - G) s
         double e[4] { v[0], v[1], v[2], v[3] }, o[4], in0 = x, eF = yF;
         for (int pass = 0; pass < passes; ++pass) {
@@ -236,7 +248,10 @@ struct VFilter
             const double Gp = G[0] * G[1] * G[2] * G[3];
             const double y4 = (Gp * x + S) / (1.0 + kf * Gp);
             double in = x - kf * y4; in0 = in;
-            for (int i = 0; i < 4; ++i) { o[i] = G[i] * in + B[i]; e[i] = in - o[i]; in = o[i]; }
+            for (int i = 0; i < 4; ++i) {
+                o[i] = G[i] * in + B[i]; e[i] = in - o[i];
+                in = (bend && (weightMode & 2) && i < 3) ? ftanh (o[i] * 0.8) * 1.25 : o[i];   // each stage's buffer bends a little (the weight)
+            }
             eF = y4;
             if (pass + 1 < passes) { for (int i = 0; i < 4; ++i) e[i] = 0.5 * (e[i] + v[i]); eF = 0.5 * (y4 + yF); }   // the mid-point for the final solve
         }
@@ -297,6 +312,7 @@ struct VFilter
 constexpr double kDriveCem = 1.4, kDriveLadder = 1.1, kDriveSem = 1.4;
 inline double driveScale = 1.0, fbScale = 1.0;      // for measuring only
 #define OBM_HAS_DRIVESCALE 1
+#define OBM_HAS_WEIGHT 1
 // the filter's input bandwidth: the mixer op-amp and the input network let nothing far above the audio band into
 // the curves - so the curves never fold the oscillators' ultrasonic edges back down as grit (4-pole, 20 kHz)
 struct InLp
@@ -465,6 +481,7 @@ struct Voice
         fs = rate; tick = std::max (8, 8 * osFactor);
         capA = 1.0 - std::exp (-2.0 * kPi * 3.8 / fs);
         mixA = 1.0 - std::exp (-2.0 * kPi * 3500.0 / fs);
+        flt.aLo = 1.0 - std::exp (-2.0 * kPi * 2500.0 / fs);
         driftA = 1.0 - std::exp (-tick / (0.26 * fs));
         fType = std::clamp (h.filter, 0, kFilterTypes - 1); flt.type = fType;
         Rng r; r.s = 0x9E3779B9u * (uint32_t) (index + 1) + 977u;           // the same card every time
@@ -499,7 +516,7 @@ struct Voice
         // the circuits matched in loudness (measured, K-weighted, over cutoff and emphasis), so a choice is heard
         // for its sound and not for being louder: the 12 dB SEM lets more through
         // (measured again with the nonlinear stages, over all 50 presets: each circuit as loud as the CEM3372 was before)
-        outTrim = fType == FtSem ? 0.7562 : (fType == FtLadder ? 0.9858 : 0.8190);
+        outTrim = fType == FtSem ? 0.7562 : (fType == FtLadder ? 0.9858 : 0.9534);
         // the oscillator circuit
         double curv = 0, round = 0, tiltHz = 0; hwDrift = 1.0;
         switch (h.vco) {
@@ -832,77 +849,6 @@ struct Delay
         }
     }
 };
-// Reverb: the Lexicon 480L's own factory programs, as Flexiverb 480 runs them - each type is the 480L program
-// it is named after, with all of that program's settings (shape, spread, size, diffusion, bass multiply,
-// crossover, the treble decay, the pre-echoes):
-//   PLATE    4.1 A Plate          ROOM  2.2 Large Room        CHAMBER  2.8 Large Chamber
-//   HALL     1.1 Large Hall       480   11.1 Large Random Hall (the 480L's own sound: the moving, random tank)
-// DECAY sets the mid reverb time, SIZE scales the program's size, PRE-DELAY and DAMP (the high cut) are the
-// program's own; choosing a type on the panel loads that program's decay, pre-delay and damping onto the knobs.
-// The dry signal passes untouched; MIX adds the reverb. All five are matched in loudness.
-enum RevType { RvPlate = 0, RvRoom, RvChamber, RvHall, Rv480, kRevTypes };
-inline const char* revName (int t) { static const char* n[] = { "PLATE", "ROOM", "CHAMBER", "HALL", "480" }; return n[std::clamp (t, 0, kRevTypes - 1)]; }
-inline const l480::Program& revProgram (int t)
-{
-    static const int bank[kRevTypes] = { 4, 2, 2, 1, 11 }, num[kRevTypes] = { 1, 2, 8, 1, 1 };
-    t = std::clamp (t, 0, kRevTypes - 1);
-    const int i = l480::findProgram (bank[t], num[t]);
-    return l480::programs()[(size_t) std::max (0, i)];
-}
-// the program's own values for the panel's knobs: decay (s), pre-delay (ms), damping (Hz)
-inline double revDefaultDecay (int t) { const auto& p = revProgram (t); return l480::programValue (p, 0); }
-inline double revDefaultPre (int t)   { const auto& p = revProgram (t); return l480::programValue (p, 5); }
-inline double revDefaultDamp (int t)  { const auto& p = revProgram (t); return std::min (20000.0f, l480::programValue (p, 4)); }
-struct Reverb
-{
-    std::unique_ptr<l480::AlgoBase> algo[kRevTypes]; double fs = 48000; int cur = -1, next = -1; float fade = 1.0f;
-    float v[l480::kMaxParams] {};
-    // the five matched in loudness (K-weighted wet level on a sustained chord, each at its own program settings)
-    static constexpr float revTrim[kRevTypes] = { 0.4340f, 0.4236f, 0.3576f, 0.3780f, 0.3077f };   // HALL as loud at MIX as the earlier reverb
-    void prepare (double r, int)
-    {
-        fs = r;
-        for (int t = 0; t < kRevTypes; ++t) {
-            if (! algo[t]) algo[t] = l480::makeAlgo (revProgram (t).algo);
-            algo[t]->prepare ((float) fs); algo[t]->reset();
-        }
-        cur = next = -1; fade = 1.0f;
-    }
-    void clear() { for (auto& a : algo) if (a) a->reset(); }
-    void process (float* L, float* R, int n, int type, double decay, double size, double preMs, double dampHz, double mixv)
-    {
-        if (n <= 0 || ! algo[0]) return;
-        type = std::clamp (type, 0, kRevTypes - 1);
-        if (cur < 0) { cur = next = type; algo[cur]->reset(); fade = 1.0f; }
-        else if (type != next) next = type;                          // fade the old one out, then the new one in
-        const auto& pr = revProgram (cur);
-        for (int i = 0; i < l480::kMaxParams; ++i) v[i] = l480::programValue (pr, i);
-        v[0] = (float) std::clamp (decay, 0.1, 30.0);
-        v[3] = (float) std::clamp (l480::programValue (pr, 3) * size, 1.0, 40.0);
-        v[4] = (float) std::clamp (dampHz, 1000.0, 20000.0);
-        v[5] = (float) std::clamp (preMs, 0.0, 250.0);
-        v[11] = 100.0f;                                                // wet only: the dry stays outside
-        algo[cur]->set (v, pr.bank);
-        // the five matched in loudness (K-weighted, measured on a chord at each program's own settings)
-        const float m = (float) mixv, step = (float) (1.0 / (0.012 * fs));
-        l480::Ctx c;
-        for (int i = 0; i < n; ++i) {
-            float wl = L[i], wr = R[i];
-            algo[cur]->process (wl, wr, c);
-            if (next != cur) {
-                fade -= step;
-                if (fade <= 0.0f) { cur = next; algo[cur]->reset(); fade = 0.0f;
-                                    const auto& p2 = revProgram (cur); for (int k = 0; k < l480::kMaxParams; ++k) v[k] = l480::programValue (p2, k);
-                                    v[0] = (float) std::clamp (decay, 0.1, 30.0); v[3] = (float) std::clamp (l480::programValue (p2, 3) * size, 1.0, 40.0);
-                                    v[4] = (float) std::clamp (dampHz, 1000.0, 20000.0); v[5] = (float) std::clamp (preMs, 0.0, 250.0); v[11] = 100.0f;
-                                    algo[cur]->set (v, p2.bank); }
-            } else if (fade < 1.0f) fade = std::min (1.0f, fade + step);
-            const float g = m * revTrim[cur] * fade;
-            L[i] += g * wl; R[i] += g * wr;
-        }
-    }
-};
-
 // ------------------------------------------------------------------ arpeggiator
 enum ArpMode { AUp = 0, ADown, AUpDown, ARandom, AAsPlayed, AChord, kArpModes };
 inline const char* arpModeName (int m) { static const char* n[] = { "UP", "DOWN", "UP/DOWN", "RANDOM", "AS PLAYED", "CHORD" }; return n[std::clamp (m, 0, 5)]; }

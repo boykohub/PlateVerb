@@ -99,7 +99,7 @@ target_compile_features(OBM32 PRIVATE cxx_std_17)
 target_compile_definitions(OBM32 PUBLIC
   JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(OBM32
-  PRIVATE juce::juce_audio_processors juce::juce_dsp
+  PRIVATE juce::juce_audio_processors juce::juce_audio_formats juce::juce_dsp
   PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_lto_flags)
 
 # ---------------------------------------------------------------- M12 (Oberheim Matrix-12 / Xpander voice)

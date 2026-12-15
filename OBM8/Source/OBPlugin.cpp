@@ -762,8 +762,130 @@ public:
 };
 
 //==============================================================================
+// the reverb EQ's curve: the analog response of the four bands; drag a point (frequency and gain), the wheel
+// over a point sets its Q, a double click sets its gain back to 0
+class EqCurve : public Component, private Timer
+{
+public:
+    explicit EqCurve (AudioProcessorValueTreeState& s) : st (s) { startTimerHz (25); }
+    std::function<obm::EqSettings()> get;
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        auto r = getLocalBounds().toFloat();
+        draw3d::well (g, r, 6.0f);
+        const auto a = area();
+        g.setFont (uiFont (9.5f, 1));
+        for (double f : { 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0 }) {
+            const float x = xOf (f); g.setColour (L.menuText.withAlpha (0.13f)); g.drawVerticalLine ((int) x, a.getY(), a.getBottom());
+            g.setColour (L.menuText.withAlpha (0.5f));
+            g.drawText (f >= 1000 ? String ((int) (f / 1000)) + "k" : String ((int) f), Rectangle<float> (34, 12).withCentre ({ x, a.getBottom() + 8 }), Justification::centred, false);
+        }
+        for (int d : { -18, -12, -6, 0, 6, 12, 18 }) {
+            const float y = yOf (d); g.setColour (L.menuText.withAlpha (d == 0 ? 0.3f : 0.12f)); g.drawHorizontalLine ((int) y, a.getX(), a.getRight());
+            g.setColour (L.menuText.withAlpha (0.5f)); g.drawText ((d > 0 ? "+" : "") + String (d), Rectangle<float> (26, 12).withCentre ({ a.getX() - 14, y }), Justification::centred, false);
+        }
+        const auto e = get ? get() : obm::EqSettings();
+        const float alpha = e.on ? 1.0f : 0.35f;
+        Path p; bool first = true;
+        for (float x = a.getX(); x <= a.getRight(); x += 1.5f) {
+            const double f = fOf (x); double m2 = 1.0;
+            for (int b = 0; b < 4; ++b) m2 *= obm::eqMag2 (obm::eqKind (e, b), f, e.f[b], e.g[b], e.q[b]);
+            const float y = yOf (jlimit (-24.0, 24.0, 10.0 * std::log10 (m2)));
+            if (first) { p.startNewSubPath (x, y); first = false; } else p.lineTo (x, y);
+        }
+        Path fill (p); fill.lineTo (a.getRight(), yOf (0)); fill.lineTo (a.getX(), yOf (0)); fill.closeSubPath();
+        g.setColour (L.accent.withAlpha (0.12f * alpha)); g.fillPath (fill);
+        g.setColour (L.accent.withAlpha (alpha)); g.strokePath (p, PathStrokeType (2.0f));
+        static const char* nm[4] = { "1", "2", "3", "4" };
+        for (int b = 0; b < 4; ++b) {
+            const Point<float> c (xOf (e.f[b]), yOf (e.g[b]));
+            g.setColour (Colours::black.withAlpha (0.5f)); g.fillEllipse (Rectangle<float> (18, 18).withCentre (c.translated (0, 1)));
+            g.setColour (b == drag || b == hover ? L.accent : L.menuText.withAlpha (0.85f * alpha + 0.1f)); g.fillEllipse (Rectangle<float> (16, 16).withCentre (c));
+            g.setColour (Colours::black.withAlpha (0.85f)); g.setFont (uiFont (10.0f, 2)); g.drawText (nm[b], Rectangle<float> (16, 16).withCentre (c), Justification::centred, false);
+        }
+    }
+    void mouseMove (const MouseEvent& e) override { const int h = nodeAt (e.position); if (h != hover) { hover = h; repaint(); } }
+    void mouseExit (const MouseEvent&) override { hover = -1; repaint(); }
+    void mouseDown (const MouseEvent& e) override
+    {
+        drag = nodeAt (e.position);
+        if (drag >= 0) for (auto* id : { "f", "g" }) if (auto* q = par (drag, id)) q->beginChangeGesture();
+    }
+    void mouseDrag (const MouseEvent& e) override
+    {
+        if (drag < 0) return;
+        const auto a = area();
+        set (drag, "f", (float) fOf (jlimit (a.getX(), a.getRight(), e.position.x)));
+        set (drag, "g", (float) jlimit (-18.0, 18.0, gOf (e.position.y)));
+        repaint();
+    }
+    void mouseUp (const MouseEvent&) override
+    {
+        if (drag >= 0) for (auto* id : { "f", "g" }) if (auto* q = par (drag, id)) q->endChangeGesture();
+        drag = -1; repaint();
+    }
+    void mouseDoubleClick (const MouseEvent& e) override
+    {
+        const int b = nodeAt (e.position); if (b < 0) return;
+        if (auto* q = par (b, "g")) { q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (0.0f)); q->endChangeGesture(); }
+    }
+    void mouseWheelMove (const MouseEvent& e, const MouseWheelDetails& w) override
+    {
+        const int b = nodeAt (e.position); if (b < 0) return;
+        if (auto* q = par (b, "q")) {
+            const float v = q->convertFrom0to1 (q->getValue()) * std::pow (2.0f, w.deltaY * 1.5f);
+            q->beginChangeGesture(); q->setValueNotifyingHost (q->convertTo0to1 (jlimit (0.3f, 8.0f, v))); q->endChangeGesture();
+        }
+    }
+private:
+    AudioProcessorValueTreeState& st; int drag = -1, hover = -1; uint64 lastHash = 0;
+    Rectangle<float> area() const { return getLocalBounds().toFloat().withTrimmedLeft (34).withTrimmedRight (14).withTrimmedTop (12).withTrimmedBottom (22); }
+    float xOf (double f) const { const auto a = area(); return a.getX() + a.getWidth() * (float) (std::log (f / 20.0) / std::log (1000.0)); }
+    double fOf (float x) const { const auto a = area(); return 20.0 * std::pow (1000.0, (double) jlimit (0.0f, 1.0f, (x - a.getX()) / a.getWidth())); }
+    float yOf (double d) const { const auto a = area(); return a.getCentreY() - (float) (d / 20.0) * a.getHeight() * 0.5f; }
+    double gOf (float y) const { const auto a = area(); return (a.getCentreY() - y) / (a.getHeight() * 0.5) * 20.0; }
+    RangedAudioParameter* par (int b, const char* k) const { return st.getParameter ("rveq" + String (b + 1) + k); }
+    void set (int b, const char* k, float v) { if (auto* q = par (b, k)) q->setValueNotifyingHost (q->convertTo0to1 (v)); }
+    int nodeAt (Point<float> p) const
+    {
+        if (! get) return -1;
+        const auto e = get(); int best = -1; float bd = 15.0f;
+        for (int b = 0; b < 4; ++b) { const float d = p.getDistanceFrom ({ xOf (e.f[b]), yOf (e.g[b]) }); if (d < bd) { bd = d; best = b; } }
+        return best;
+    }
+    void timerCallback() override
+    {
+        if (! isShowing() || ! get) return;
+        const auto e = get(); uint64 h = (uint64) e.on * 7 + (uint64) e.t1 * 13 + (uint64) e.t4 * 17;
+        for (int b = 0; b < 4; ++b) h = h * 1000003ull + (uint64) (e.f[b] * 10) * 31 + (uint64) ((e.g[b] + 40) * 100) * 37 + (uint64) (e.q[b] * 1000) * 41;
+        if (h != lastHash) { lastHash = h; repaint(); }
+    }
+};
+
+// the panel's IR box: the file in use; a click opens the menu (load, built-in, the EQ page)
+class IrBox : public Component, public SettableTooltipClient
+{
+public:
+    String text { "BUILT-IN ROOM" }; std::function<void()> onClick;
+    void paint (Graphics& g) override
+    {
+        const auto& L = Look::get();
+        auto r = getLocalBounds().toFloat().reduced (0.5f);
+        draw3d::well (g, r);
+        Path p; const float ax = r.getRight() - 10, ay = r.getCentreY();
+        p.startNewSubPath (ax - 3.5f, ay - 2); p.lineTo (ax, ay + 2); p.lineTo (ax + 3.5f, ay - 2);
+        g.setColour (L.menuText.withAlpha (isMouseOver (true) ? 1.0f : 0.7f)); g.strokePath (p, PathStrokeType (1.5f));
+        g.setFont (uiFont (12.0f, 1)); g.setColour (L.menuText.withAlpha (isMouseOver (true) ? 1.0f : 0.85f));
+        g.drawFittedText (text, getLocalBounds().withTrimmedLeft (6).withTrimmedRight (18), Justification::centred, 1, 0.75f);
+    }
+    void mouseEnter (const MouseEvent&) override { repaint(); }
+    void mouseExit (const MouseEvent&) override { repaint(); }
+    void mouseDown (const MouseEvent&) override { if (onClick) onClick(); }
+};
+
 // SETTINGS: THEMES (gradients and materials of every surface), LOOK (text colours and size),
-// HARDWARE (the circuits, components, stages and oversampling), EFFECTS (reverb type, BBD)
+// HARDWARE (the circuits, components, stages and oversampling), EFFECTS (BBD), REVERB (the IR files and the EQ)
 class SettingsPage : public Page
 {
 public:
@@ -771,8 +893,8 @@ public:
     std::function<void (std::function<void (Colour)>)> onEyedropper;
     explicit SettingsPage (OBProcessor& p) : Page ("SETTINGS", 1340, 626), proc (p), at (p.apvts)
     {
-        const char* tn[4] = { "THEMES", "LOOK", "HARDWARE", "EFFECTS" };
-        for (int i = 0; i < 4; ++i) { tabKey[i].setButtonText (tn[i]); addAndMakeVisible (tabKey[i]); tabKey[i].onClick = [this, i] { showTab (i); }; }
+        const char* tn[5] = { "THEMES", "LOOK", "HARDWARE", "EFFECTS", "REVERB" };
+        for (int i = 0; i < 5; ++i) { tabKey[i].setButtonText (tn[i]); addAndMakeVisible (tabKey[i]); tabKey[i].onClick = [this, i] { showTab (i); }; }
         // THEMES
         addChildComponent (themes); themes.refresh();
         themes.onPick = [this] (int b, const String& u) { if (b >= 0) Look::get().applyBuiltin (b); else Look::get().loadUserTheme (u); Look::get().save(); lookChanged (true); };
@@ -826,8 +948,30 @@ public:
         const char* hw[10] = { "hwfilt", "hwfcap", "hwpairs", "hwvco", "caps", "volstage", "mststage", "osq", "hwcem", "hwota" };
         for (int i = 0; i < 10; ++i) { addChildComponent (hwBox[i]); at.box (hwBox[i], hw[i]); }
         hwBox[0].onChange = [this] { updateMatch(); };
-        const char* fx[3] = { "rvtype", "bbdbw", "bbdnoise" };
-        for (int i = 0; i < 3; ++i) { addChildComponent (fxBox[i]); at.box (fxBox[i], fx[i]); }
+        const char* fx[2] = { "bbdbw", "bbdnoise" };
+        for (int i = 0; i < 2; ++i) { addChildComponent (fxBox[i]); at.box (fxBox[i], fx[i]); }
+        // REVERB: the IR files and the EQ
+        irLoad[0].setButtonText ("LOAD"); irLoad[1].setButtonText ("LOAD"); irClear[0].setButtonText ("CLEAR"); irClear[1].setButtonText ("CLEAR");
+        irBuiltin.setButtonText ("BUILT-IN ROOM");
+        for (int i = 0; i < 2; ++i) {
+            addChildComponent (irLoad[i]); addChildComponent (irClear[i]);
+            irLoad[i].onClick = [this, i] { if (onChooseIr) onChooseIr (i); };
+            irClear[i].onClick = [this, i] { proc.clearIr (i); repaint(); };
+        }
+        addChildComponent (irBuiltin); irBuiltin.onClick = [this] { proc.clearIr (-1); repaint(); };
+        eqOn.setButtonText ("EQ ON"); addChildComponent (eqOn); at.toggle (eqOn, "rveqon");
+        addChildComponent (eqType[0]); at.box (eqType[0], "rveq1t"); addChildComponent (eqType[1]); at.box (eqType[1], "rveq4t");
+        auto& R = proc.apvts;
+        for (int b = 0; b < 4; ++b) {
+            const String id = "rveq" + String (b + 1);
+            eqF[b].name = "FREQ"; eqF[b].marks = pctProp (R.getParameterRange (id + "f"), { 20, 100, 1000, 10000, 20000 }, [] (float v) { return v >= 1000 ? String ((int) (v / 1000)) + "k" : String ((int) v); });
+            eqG[b].name = "GAIN"; eqG[b].marks = pctProp (R.getParameterRange (id + "g"), { -18, -6, 0, 6, 18 }, [] (float v) { return (v > 0 ? "+" : "") + String ((int) v); });
+            eqQ[b].name = "Q"; eqQ[b].marks = pctProp (R.getParameterRange (id + "q"), { 0.3f, 1.0f, 2.0f, 4.0f, 8.0f }, [] (float v) { return v < 1 ? String (".3") : String ((int) v); });
+            for (auto* k : { &eqF[b], &eqG[b], &eqQ[b] }) addChildComponent (k);
+            at.slider (eqF[b], id + "f"); at.slider (eqG[b], id + "g"); at.slider (eqQ[b], id + "q");
+        }
+        curve.get = [this] { return proc.eqNow(); };
+        addChildComponent (curve);
         selectSurface (0);
         showTab (0);
     }
@@ -835,10 +979,10 @@ public:
     void showTab (int t)
     {
         tab = t;
-        static const int hgt[4] = { 520, 470, 540, 440 };
-        boxH = hgt[jlimit (0, 3, t)]; resized();
-        for (int i = 0; i < 4; ++i) tabKey[i].setToggleState (i == t, dontSendNotification);
-        const bool th = t == 0, lk = t == 1, hw = t == 2, fx = t == 3;
+        static const int hgt[5] = { 520, 470, 540, 330, 560 };
+        boxH = hgt[jlimit (0, 4, t)]; resized();
+        for (int i = 0; i < 5; ++i) tabKey[i].setToggleState (i == t, dontSendNotification);
+        const bool th = t == 0, lk = t == 1, hw = t == 2, fx = t == 3, rv = t == 4;
         for (Component* c : std::initializer_list<Component*> { &themes, &saveTheme, &delTheme, &eyeKey, &bar, &stopChip, &angle, &amount, &material, &preview }) c->setVisible (th);
         for (auto& k : surfKey) k.setVisible (th);
         for (auto* ch : palette) ch->setVisible (th);
@@ -848,6 +992,8 @@ public:
         for (auto& b : hwBox) b.setVisible (hw);
         shownFt = -1; updateMatch();
         for (auto& b : fxBox) b.setVisible (fx);
+        for (Component* c : std::initializer_list<Component*> { &irLoad[0], &irLoad[1], &irClear[0], &irClear[1], &irBuiltin, &eqOn, &eqType[0], &eqType[1], &curve }) c->setVisible (rv);
+        for (int b = 0; b < 4; ++b) for (auto* k : { &eqF[b], &eqG[b], &eqQ[b] }) k->setVisible (rv);
         refresh();
         repaint();
     }
@@ -858,7 +1004,10 @@ public:
         textSize.setValue (Look::get().textScale, dontSendNotification);
         updateKeys(); repaint();
     }
-    void openTab (int t) { showTab (jlimit (0, 3, t)); }
+    void openTab (int t) { showTab (jlimit (0, 4, t)); }
+    std::function<void (int)> onChooseIr;                          // side 0: LEFT (or the one file), 1: RIGHT
+    int shownIr = -1;
+    void updateIr() { if (proc.irSerial.load() != shownIr) { shownIr = proc.irSerial.load(); repaint(); } }
     int filterType() const { return (int) proc.apvts.getRawParameterValue ("hwfilt")->load(); }
     // only the matching that belongs to the chosen filter is shown
     void updateMatch()
@@ -911,13 +1060,44 @@ public:
                 g.setFont (uiFont (11.0f, 1)); g.setColour (L.text.withAlpha (0.9f));
                 g.drawFittedText (match ? md[jlimit (0, 2, ft)] : hd[i], Rectangle<int> (hwBox[i].getRight() + 14, hwBox[i].getY() - 22, 352, 110), Justification::topLeft, 7, 1.0f);
             }
+        } else if (tab == 4) {
+            const auto& P = proc;
+            auto file = [&] (int s, Rectangle<int> r) {
+                draw3d::well (g, r.toFloat());
+                const bool has = P.hasIr (s), missing = ! has && P.irPath[s].isNotEmpty();
+                g.setFont (uiFont (12.0f, 1)); g.setColour (L.menuText.withAlpha (has ? 1.0f : 0.55f));
+                const String t = has ? File (P.irPath[s]).getFileName() : (missing ? "MISSING: " + File (P.irPath[s]).getFileName() : String (s == 0 ? "- (BUILT-IN ROOM)" : "-"));
+                g.drawFittedText (t, r.reduced (10, 0), Justification::centredLeft, 1, 0.8f);
+            };
+            g.setFont (uiFont (11.0f, 2)); g.setColour (L.dim);
+            lab ("LEFT  -  OR THE ONE FILE (STEREO OR MONO)", { irFileR[0].getX(), irFileR[0].getY() - 20, 420, 18 });
+            lab ("RIGHT  -  FOR A PAIR OF FILES", { irFileR[1].getX(), irFileR[1].getY() - 20, 420, 18 });
+            file (0, irFileR[0]); file (1, irFileR[1]);
+            g.setFont (uiFont (12.0f, 2)); g.setColour (L.text);
+            g.drawText (P.irInfo, irBuiltin.getRight() + 14, irBuiltin.getY(), 360, irBuiltin.getHeight(), Justification::centredLeft, false);
+            g.setFont (uiFont (11.0f, 1)); g.setColour (L.text.withAlpha (0.9f));
+            g.drawFittedText ("One stereo file: its left channel for the left side, its right for the right. One mono file: the same on both sides. "
+                              "A pair: LEFT and RIGHT files. Two stereo files are a true-stereo pair (the LEFT file is the room's answer to the left input, "
+                              "in both outputs; the RIGHT file to the right input). Two mono files: the left input through LEFT, the right through RIGHT. "
+                              "WAV, AIFF, FLAC or OGG, any rate, up to 15 s. Every IR is matched in energy - all equally loud. "
+                              "LENGTH (on the panel) shortens the tail with a smooth fade; loading a file sets it to the file's length.",
+                              Rectangle<int> (irFileR[0].getX(), irBuiltin.getBottom() + 14, 500, 140), Justification::topLeft, 9, 1.0f);
+            g.setFont (uiFont (11.0f, 2)); g.setColour (L.dim);
+            lab ("REVERB EQ  -  DRAG A POINT, THE WHEEL FOR ITS Q, DOUBLE-CLICK FOR 0 dB", { curve.getX(), curve.getY() - 20, 600, 18 });
+            static const char* bn[4] = { "1  LOW", "2  LOW MID", "3  HIGH MID", "4  HIGH" };
+            for (int b = 0; b < 4; ++b) {
+                g.setFont (uiFont (12.0f, 2)); g.setColour (L.text);
+                g.drawText (bn[b], eqF[b].getX() + 6, eqF[b].getY() - 26, 160, 20, Justification::left, false);
+            }
+            g.setFont (uiFont (11.0f, 1)); g.setColour (L.text.withAlpha (0.85f));
+            g.drawFittedText ("Analog curves: each band is matched to the analog circuit's response, so the high bands keep their shape up to 20 kHz. On the reverb only - the dry sound stays as it is.",
+                              Rectangle<int> (curve.getX(), curve.getBottom() + 6, curve.getWidth(), 30), Justification::topLeft, 2, 1.0f);
         } else {
-            static const char* fn[3] = { "REVERB TYPE", "BBD FILTERS", "BBD HISS" };
-            static const char* fd[3] = {
-                "The Lexicon 480L's own programs: PLATE = 4.1 A Plate, ROOM = 2.2 Large Room, CHAMBER = 2.8 Large Chamber, HALL = 1.1 Large Hall, 480 = 11.1 Large Random Hall. Choosing one loads its decay, pre-delay and damping. All five equally loud. Also on the panel.",
+            static const char* fn[2] = { "BBD FILTERS", "BBD HISS" };
+            static const char* fd[2] = {
                 "Chorus and flanger are bucket-brigade (MN3009-class) models: two BBDs swept 180 degrees apart, a filter before and after each, the BBD's soft saturation and the highs it loses as its clock slows. Vintage: 8 kHz filters, as in the period units. Wide: 12 kHz.",
                 "The BBDs' own hiss, very low. Off by default." };
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 2; ++i) {
                 g.setFont (uiFont (10.5f, 2)); g.setColour (L.dim); lab (fn[i], { fxBox[i].getX(), fxBox[i].getY() - 20, 300, 18 });
                 g.setFont (uiFont (10.5f, 1)); g.setColour (L.text.withAlpha (0.85f));
                 g.drawFittedText (fd[i], Rectangle<int> (fxBox[i].getRight() + 16, fxBox[i].getY() - 20, 900, 84), Justification::topLeft, 4, 1.0f);
@@ -955,16 +1135,34 @@ public:
         // HARDWARE: two columns
         for (int i = 0; i < 8; ++i) hwBox[i].setBounds (x0 + 4 + (i / 4) * 650, y0 + 38 + (i % 4) * 116, 270, 28);
         hwBox[8].setBounds (hwBox[2].getBounds()); hwBox[9].setBounds (hwBox[2].getBounds());
-        for (int i = 0; i < 3; ++i) fxBox[i].setBounds (x0 + 4, y0 + 38 + i * 110, 270, 28);
+        for (int i = 0; i < 2; ++i) fxBox[i].setBounds (x0 + 4, y0 + 38 + i * 110, 270, 28);
+        // REVERB: the files on the left, the EQ curve on the right, the four bands' knobs underneath
+        for (int i = 0; i < 2; ++i) {
+            irFileR[i] = { x0 + 4, y0 + 38 + i * 64, 330, 28 };
+            irLoad[i].setBounds (irFileR[i].getRight() + 8, irFileR[i].getY() + 2, 64, 24);
+            irClear[i].setBounds (irLoad[i].getRight() + 6, irFileR[i].getY() + 2, 64, 24);
+        }
+        irBuiltin.setBounds (x0 + 4, y0 + 150, 130, 24);
+        const int cx = x0 + 560;
+        curve.setBounds (cx, y0 + 38, box.getRight() - 20 - cx, 210);
+        eqOn.setBounds (curve.getRight() - 74, y0 + 10, 74, 22);
+        const int gw = (box.getWidth() - 40) / 4, ky = y0 + 318, kh = 126;
+        for (int b = 0; b < 4; ++b) {
+            const int gx = box.getX() + 20 + b * gw, kw = (gw - 12) / 3;
+            eqF[b].setBounds (gx, ky, kw, kh); eqG[b].setBounds (gx + kw, ky, kw, kh); eqQ[b].setBounds (gx + 2 * kw, ky, kw, kh);
+        }
+        eqType[0].setBounds (eqF[0].getX() + 90, ky - 30, 90, 22); eqType[1].setBounds (eqF[3].getX() + 90, ky - 30, 90, 22);
+        { std::vector<Knob*> ks; for (int b = 0; b < 4; ++b) { ks.push_back (&eqF[b]); ks.push_back (&eqG[b]); ks.push_back (&eqQ[b]); } equalise (ks); }
         // the X stays on top
         for (auto* c : getChildren()) if (dynamic_cast<CloseX*> (c) != nullptr) c->toFront (false);
     }
 private:
     OBProcessor& proc; Attach at; int tab = 0; bool syncing = false;
-    Word tabKey[4], saveTheme, delTheme, eyeKey, surfKey[kSurfaces], resetLook;
+    Word tabKey[5], saveTheme, delTheme, eyeKey, surfKey[kSurfaces], resetLook;
+    Word irLoad[2], irClear[2], irBuiltin, eqOn; Box eqType[2]; Knob eqF[4], eqG[4], eqQ[4]; EqCurve curve { proc.apvts }; Rectangle<int> irFileR[2];
     ThemeList themes; GradientBar bar; ColourChip stopChip; Knob angle, amount; Box material; SurfacePreview preview;
     OwnedArray<ColourChip> palette, recent, lookChips;
-    Slider textSize; Box hwBox[10], fxBox[3]; int shownFt = -1;
+    Slider textSize; Box hwBox[10], fxBox[2]; int shownFt = -1;
     void selectSurface (int i)
     {
         for (int k = 0; k < kSurfaces; ++k) surfKey[k].setToggleState (k == i, dontSendNotification);
@@ -1293,7 +1491,8 @@ public:
         fxOn[0].setButtonText ("ON"); fxOn[1].setButtonText ("ON"); fxOn[2].setButtonText ("ON");
         word (fxOn[0], "fxmodon"); word (fxOn[1], "dlon"); word (fxOn[2], "rvon");
         content.addAndMakeVisible (fxType); at.box (fxType, "fxmodtype");
-        content.addAndMakeVisible (rvType); at.box (rvType, "rvtype"); rvType.setTooltip ("The 480L program: choosing one loads its decay, pre-delay and damping");
+        content.addAndMakeVisible (irBox); irBox.setTooltip ("The reverb's impulse response: load a file (or a LEFT and RIGHT pair), or the built-in room");
+        irBox.onClick = [this] { irMenu(); }; refreshIrBox();
         dlSync.setButtonText ("SYNC"); dlPing.setButtonText ("PING-PONG"); word (dlSync, "dlsync"); word (dlPing, "dlping");
         auto& R = proc.apvts;
         auto rangeOf = [&R] (const char* id) { return R.getParameterRange (id); };
@@ -1312,14 +1511,17 @@ public:
         knob (dlFb, "FEEDBACK", { { 0.0f, "0" }, { 0.5f, "" }, { 1.0f, "95" } }, "dlfb");
         knob (dlTone, "TONE", pctProp (rangeOf ("dltone"), { 500, 2000, 4000, 10000, 20000 }, [] (float v) { return v >= 1000 ? String ((int) (v / 1000)) + "k" : String ((int) v); }), "dltone");
         knob (dlMix, "MIX", pctMarks(), "dlmix");
-        knob (rvDecay, "DECAY", pctProp (rangeOf ("rvdecay"), { 0.3f, 1.f, 3.f, 7.f, 15.f }, f1), "rvdecay");
-        knob (rvSize, "SIZE", { { 0.0f, "50" }, { 0.5f, "100" }, { 1.0f, "150" } }, "rvsize");
+        knob (rvDecay, "LENGTH", pctProp (rangeOf ("rvdecay"), { 0.3f, 1.f, 3.f, 7.f, 15.f }, f1), "rvdecay");
+        rvDecay.setTooltip ("How long the IR runs: shortens its tail with a smooth fade (loading a file sets it to the file's length)");
         knob (rvPre, "PRE-DELAY", { { 0.0f, "0" }, { 0.25f, "50" }, { 0.5f, "100" }, { 0.75f, "150" }, { 1.0f, "200" } }, "rvpre");
-        knob (rvDamp, "DAMP", pctProp (rangeOf ("rvdamp"), { 1000, 3000, 6000, 12000, 20000 }, [] (float v) { return String ((int) (v / 1000)) + "k"; }), "rvdamp");
+        auto dbm = [] { return std::vector<Mark> { { 0.0f, "-18" }, { 1.0f / 6, "" }, { 2.0f / 6, "-6" }, { 0.5f, "0" }, { 4.0f / 6, "+6" }, { 5.0f / 6, "" }, { 1.0f, "+18" } }; };
+        knob (rvLow, "EQ LOW", dbm(), "rveq1g"); knob (rvHigh, "EQ HIGH", dbm(), "rveq4g");
+        rvLow.setTooltip ("The reverb EQ's band 1 (all four bands: SETTINGS > REVERB, or the IR menu)"); rvHigh.setTooltip ("The reverb EQ's band 4 (all four bands: SETTINGS > REVERB, or the IR menu)");
         knob (rvMix, "MIX", pctMarks(), "rvmix");
 
         content.addChildComponent (settings);
         settings.onClose = [this] { showSettings (false); };
+        settings.onChooseIr = [this] (int side) { chooseIr (side); };
         settings.onLook = [this] { lnf.refresh(); repaintAll(); };
         settings.onEyedropper = [this] (std::function<void (Colour)> cb) { startEyedropper (std::move (cb)); };
         addChildComponent (dropper);
@@ -1342,12 +1544,46 @@ public:
     void openForShot (int i, int theme = -1)
     {
         if (theme >= 0) { Look::get().applyBuiltin (theme); lnf.refresh(); repaintAll(); }
-        if (i == 3 || (i >= 6 && i <= 9)) { showSettings (true); settings.openTab (i >= 6 ? i - 6 : 0); }
+        if (i == 3 || (i >= 6 && i <= 10)) { showSettings (true); settings.openTab (i >= 6 ? i - 6 : 0); }
         else if (i == 4) showBrowser (true);
         else if (i == 5) setKeyboard (true);
         else showPage (i);
     }
     int contentH() const { return kH + (kbOpen ? kKb : 0); }
+    // the IR in use, on the panel
+    void refreshIrBox()
+    {
+        shownIrSerial = proc.irSerial.load();
+        irBox.text = proc.hasIr (0) || proc.hasIr (1) ? File (proc.irPath[proc.hasIr (0) ? 0 : 1]).getFileNameWithoutExtension() + (proc.hasIr (0) && proc.hasIr (1) ? "  + R" : "")
+                                                     : (proc.irPath[0].isNotEmpty() ? String ("MISSING FILE") : String ("BUILT-IN ROOM"));
+        irBox.repaint();
+    }
+    void irMenu()
+    {
+        PopupMenu m;
+        m.addItem (1, "LOAD IR  -  STEREO OR MONO FILE...");
+        m.addItem (2, "LOAD RIGHT IR  -  FOR A LEFT + RIGHT PAIR...", proc.hasIr (0));
+        m.addItem (3, "BUILT-IN ROOM", proc.hasIr (0) || proc.hasIr (1));
+        m.addSeparator();
+        m.addItem (4, "REVERB EQ AND IR FILES...");
+        m.showMenuAsync (PopupMenu::Options().withTargetComponent (&irBox), [this] (int r) {
+            if (r == 1) chooseIr (0); else if (r == 2) chooseIr (1);
+            else if (r == 3) proc.clearIr (-1);
+            else if (r == 4) { showSettings (true); settings.openTab (4); }
+        });
+    }
+    void chooseIr (int side)
+    {
+        const File start = proc.irPath[side].isNotEmpty() ? File (proc.irPath[side]).getParentDirectory() : File::getSpecialLocation (File::userDocumentsDirectory);
+        irChooser = std::make_unique<FileChooser> (side == 0 ? "Load an impulse response (stereo or mono, or the LEFT file of a pair)" : "Load the RIGHT impulse response of the pair",
+                                                   start, "*.wav;*.aif;*.aiff;*.flac;*.ogg");
+        irChooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this, side] (const FileChooser& fc) {
+            const File f = fc.getResult();
+            if (f.existsAsFile() && ! proc.loadIr (side, f))
+                AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "IMPULSE RESPONSE", "This file could not be read as audio: " + f.getFileName());
+            settings.repaint();
+        });
+    }
     void paint (Graphics& g) override { g.fillAll (Look::get().panel); }
     void resized() override
     {
@@ -1487,7 +1723,7 @@ private:
         S.push_back ({ "CHORUS  -  FLANGER", fxr[0] }); S.push_back ({ "DELAY", fxr[1] }); S.push_back ({ "REVERB", fxr[2] });
         fxOn[0].setBounds (fxr[0].getRight() - 158, fy + 3, 40, 20); fxType.setBounds (fxr[0].getRight() - 112, fy + 3, 104, 20);
         fxOn[1].setBounds (fxr[1].getRight() - 206, fy + 3, 42, 20); dlSync.setBounds (fxr[1].getRight() - 160, fy + 3, 58, 20); dlPing.setBounds (fxr[1].getRight() - 98, fy + 3, 90, 20);
-        fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20); rvType.setBounds (fxr[2].getRight() - 150, fy + 3, 98, 20);
+        fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20); irBox.setBounds (fxr[2].getRight() - 246, fy + 3, 194, 20);
         auto row = [&] (Rectangle<int> r, std::initializer_list<Knob*> ks) {
             const int n = (int) ks.size(), w = (r.getWidth() - 8) / n; int i = 0;
             for (auto* k : ks) k->setBounds (r.getX() + 4 + i++ * w, r.getY() + head, w, r.getHeight() - head - 4);
@@ -1495,13 +1731,13 @@ private:
         row (fxr[0], { &chRate, &chDepth, &chDelay, &chMix });
         row (fxr[0], { &flRate, &flDepth, &flManual, &flFb, &flMix });
         row (fxr[1], { &dlTime, &dlFb, &dlTone, &dlMix }); dlDiv.setBounds (dlTime.getBounds());
-        row (fxr[2], { &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix });
+        row (fxr[2], { &rvDecay, &rvPre, &rvLow, &rvHigh, &rvMix });
         // one size for the panel knobs, one for the effect knobs
         std::vector<Knob*> all { &cut, &emph, &contour, &ktrk, &noise, &glide, &vel, &modmix, &modspeed, &modamt, &bend, &drift, &vol, &spread, &master };
         for (int o = 0; o < 3; ++o) for (auto* k : { &oRange[o], &oTune[o], &oPw[o], &oLvl[o] }) all.push_back (k);
         for (int i = 0; i < 4; ++i) { all.push_back (&fEnv[i]); all.push_back (&aEnv[i]); }
         equalise (all);
-        equalise ({ &chRate, &chDepth, &chDelay, &chMix, &flRate, &flDepth, &flManual, &flFb, &flMix, &dlTime, &dlDiv, &dlFb, &dlTone, &dlMix, &rvDecay, &rvSize, &rvPre, &rvDamp, &rvMix });
+        equalise ({ &chRate, &chDepth, &chDelay, &chMix, &flRate, &flDepth, &flManual, &flFb, &flMix, &dlTime, &dlDiv, &dlFb, &dlTone, &dlMix, &rvDecay, &rvPre, &rvLow, &rvHigh, &rvMix });
         Page* pages[3] = { &zonesPage, &matrixPage, &arpPage };
         for (auto* pg : pages) pg->setBounds (0, 0, kW, kH);
         settings.setBounds (0, 0, kW, kH); browser.setBounds (0, 0, kW, kH);
@@ -1549,7 +1785,8 @@ private:
     {
         const bool fl = (int) proc.apvts.getRawParameterValue ("fxmodtype")->load() == 1, sy = proc.apvts.getRawParameterValue ("dlsync")->load() > 0.5f;
         if (fl != shownFl || sy != shownSync) updateVisibility();
-        if (settings.isVisible()) settings.updateMatch();
+        if (settings.isVisible()) { settings.updateMatch(); settings.updateIr(); }
+        if (proc.irSerial.load() != shownIrSerial) refreshIrBox();
         if (proc.lookSerial.load() != shownLook) {          // a preset of yours brought its theme
             shownLook = proc.lookSerial.load();
             if (Look::get().fromLine (proc.pendingLook)) { lnf.refresh(); settings.refresh(); repaintAll(); }
@@ -1570,11 +1807,11 @@ private:
     BoxLnF lnf;
     Attach at;
     Word pageKey[3], settingsKey, zoomOut, zoomIn, zoomPct, prevKey, nextKey, keysKey;
-    Box mode, modWave, fxType, rvType;
+    Box mode, modWave, fxType; IrBox irBox; std::unique_ptr<FileChooser> irChooser; int shownIrSerial = -1;
     ProgramDisplay display;
     Knob oRange[3], oTune[3], oPw[3], oLvl[3], noise, cut, emph, contour, ktrk, fEnv[4], aEnv[4], glide, modmix, modspeed, modamt, vel, bend, drift, spread;
     StageKnob vol, master;
-    Knob chRate, chDepth, chDelay, chMix, flRate, flDepth, flManual, flFb, flMix, dlTime, dlDiv, dlFb, dlTone, dlMix, rvDecay, rvSize, rvPre, rvDamp, rvMix;
+    Knob chRate, chDepth, chDelay, chMix, flRate, flDepth, flManual, flFb, flMix, dlTime, dlDiv, dlFb, dlTone, dlMix, rvDecay, rvPre, rvLow, rvHigh, rvMix;
     Word oSaw[3], oTri[3], oPul[3], sync, o3kb, o3lo, pink, glon, oscmod, filtmod, fxOn[3], dlSync, dlPing;
     ZonesPage zonesPage; MatrixPage matrixPage; ArpPage arpPage;
     SettingsPage settings; Browser browser; Keys keys; EyeDropper dropper;

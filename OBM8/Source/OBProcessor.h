@@ -3,7 +3,9 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include "OBEngine.h"
+#include "OBReverb.h"
 #include <map>
 
 using namespace juce;
@@ -15,9 +17,10 @@ using namespace juce;
     X(mode) X(cut) X(emph) X(contour) X(ktrk) X(fa) X(fd) X(fs) X(fr) X(aa) X(ad) X(as) X(ar) X(glide) X(glon) X(modmix) X(modamt) \
     X(oscmod) X(filtmod) X(vel) X(vol) X(bend) X(drift) X(modwave) X(modspeed) X(lfo2wave) X(lfo2speed) X(cca) X(ccb) \
     X(fxmodon) X(fxmodtype) X(chrate) X(chdepth) X(chdelay) X(chmix) X(flrate) X(fldepth) X(flmanual) X(flfb) X(flmix) \
-    X(dlon) X(dlsync) X(dlping) X(dltime) X(dldiv) X(dlfb) X(dltone) X(dlmix) X(rvon) X(rvdecay) X(rvsize) X(rvpre) X(rvdamp) X(rvmix) \
+    X(dlon) X(dlsync) X(dlping) X(dltime) X(dldiv) X(dlfb) X(dltone) X(dlmix) X(rvon) X(rvdecay) X(rvpre) X(rvmix) \
+    X(rveqon) X(rveq1t) X(rveq1f) X(rveq1g) X(rveq1q) X(rveq2f) X(rveq2g) X(rveq2q) X(rveq3f) X(rveq3g) X(rveq3q) X(rveq4t) X(rveq4f) X(rveq4g) X(rveq4q) \
     X(spread) X(caps) X(master) X(arpon) X(arphold) X(arpmode) X(arpoct) X(arprate) X(arpgate) X(arpswing) \
-    X(osq) X(hwfilt) X(hwfcap) X(hwpairs) X(hwcem) X(hwota) X(hwvco) X(volstage) X(mststage) X(bbdnoise) X(bbdbw) X(rvtype)
+    X(osq) X(hwfilt) X(hwfcap) X(hwpairs) X(hwcem) X(hwota) X(hwvco) X(volstage) X(mststage) X(bbdnoise) X(bbdbw)
 enum PIdx {
 #define X(n) P_##n,
     OB_PARAMS
@@ -124,24 +127,36 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
     flt ("dltone", "Delay Tone", skew (500.f, 20000.f, 4000.f), 6000.f, hz);
     flt ("dlmix", "Delay Mix", NormalisableRange<float> (0.f, 100.f), 25.f, pct);
     bln ("rvon", "Reverb On", false);
-    flt ("rvdecay", "Reverb Decay", skew (0.3f, 15.f, 3.f), 3.5f, [] (float v) { return String (v, 1) + " s"; });
-    flt ("rvsize", "Reverb Size", NormalisableRange<float> (50.f, 150.f), 100.f, pct);
+    flt ("rvdecay", "Reverb Length", skew (0.3f, 15.f, 3.f), 3.5f, [] (float v) { return String (v, 1) + " s"; });
     flt ("rvpre", "Reverb Pre-Delay", NormalisableRange<float> (0.f, 200.f), 20.f, ms);
-    flt ("rvdamp", "Reverb Damping", skew (1000.f, 20000.f, 6000.f), 7000.f, hz);
     flt ("rvmix", "Reverb Mix", NormalisableRange<float> (0.f, 100.f), 25.f, pct);
+    // the reverb's EQ: LOW and HIGH as shelf or bell, LOW MID and HIGH MID bells
+    bln ("rveqon", "Reverb EQ On", true);
+    {
+        const char* bn[4] = { "Low", "Low Mid", "High Mid", "High" };
+        const float fd[4] = { 100.f, 400.f, 2500.f, 8000.f }, qd[4] = { 0.71f, 1.0f, 1.0f, 0.71f };
+        auto db = [] (float v) { return (v > 0.04f ? "+" : "") + String (v, 1) + " dB"; };
+        auto qf = [] (float v) { return String (v, 2); };
+        for (int b = 0; b < 4; ++b) {
+            const String id = "rveq" + String (b + 1), nm = String ("Reverb EQ ") + bn[b] + " ";
+            if (b == 0 || b == 3) chc (id + "t", nm + "Type", { "SHELF", "BELL" }, 0);
+            flt (id + "f", nm + "Frequency", skew (20.f, 20000.f, 1000.f), fd[b], hz);
+            flt (id + "g", nm + "Gain", NormalisableRange<float> (-18.f, 18.f, 0.1f), 0.f, db);
+            flt (id + "q", nm + "Q", skew (0.3f, 8.f, 1.0f), qd[b], qf);
+        }
+    }
     flt ("spread", "Spread", NormalisableRange<float> (0.f, 100.f), 0.f, pct);
     StringArray caps; for (int c = 0; c < obm::kNumCaps; ++c) caps.add (obm::capName (c));
     chc ("caps", "Capacitors", caps, 0);
     flt ("master", "Master Volume", NormalisableRange<float> (-24.f, 6.f), 0.f, [] (float v) { return String (v, 1) + " dB"; });
     // hardware (SETTINGS > HARDWARE): kept when presets load, like the capacitors and master
     chc ("osq", "Oversampling", { "2X", "4X", "8X" }, 0);
-    StringArray hf, hc, hp, hv, stg, rt;
+    StringArray hf, hc, hp, hv, stg;
     for (int t = 0; t < obm::kFilterTypes; ++t) hf.add (obm::filterTypeName (t));
     for (int t = 0; t < obm::kFilterCaps; ++t) hc.add (obm::filterCapsName (t));
     for (int t = 0; t < obm::kLadderPairs; ++t) hp.add (obm::ladderPairsName (t));
     for (int t = 0; t < obm::kVcoTypes; ++t) hv.add (obm::vcoTypeName (t));
     for (int t = 0; t < obm::kStageTypes; ++t) stg.add (obm::stageName (t));
-    for (int t = 0; t < obm::kRevTypes; ++t) rt.add (obm::revName (t));
     chc ("hwfilt", "Filter Circuit", hf, 0); chc ("hwfcap", "Filter Capacitors", hc, 0);
     chc ("hwpairs", "Ladder Transistors", hp, 0); chc ("hwvco", "Oscillator Circuit", hv, 0);
     StringArray hcm, hot;
@@ -150,7 +165,6 @@ inline AudioProcessorValueTreeState::ParameterLayout makeLayout()
     chc ("hwcem", "Curtis Chip Matching", hcm, obm::CmStock); chc ("hwota", "SEM OTA Matching", hot, obm::OmMatched);
     chc ("volstage", "Volume Stage", stg, obm::StOpAmp); chc ("mststage", "Master Stage", stg, obm::StClean);
     chc ("bbdnoise", "BBD Hiss", { "OFF", "ON" }, 0); chc ("bbdbw", "BBD Filters", { "VINTAGE 8 kHz", "WIDE 12 kHz" }, 0);
-    chc ("rvtype", "Reverb Type", rt, obm::RvHall);
     // arpeggiator
     bln ("arpon", "Arp On", false); bln ("arphold", "Arp Hold", false);
     StringArray am; for (int m = 0; m < obm::kArpModes; ++m) am.add (obm::arpModeName (m));
@@ -227,10 +241,11 @@ public:
             const char* k[4] = { "src", "via", "amt", "dst" };
             for (int i = 0; i < 4; ++i) mp[s][i] = apvts.getRawParameterValue (mid (s, k[i]));
         }
-        knownRvType = (int) G (P_rvtype);
-        apvts.addParameterListener ("rvtype", &rvListener);
+        irFormats.registerBasicFormats();
+        rebuildIr();
+        lenWatch.startTimer (150);
     }
-    ~OBProcessor() override { apvts.removeParameterListener ("rvtype", &rvListener); }
+    ~OBProcessor() override { lenWatch.stopTimer(); }
     const String getName() const override { return "OBM-32"; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
@@ -256,7 +271,7 @@ public:
         applyOversampling (jlimit (0, 2, (int) G (P_osq)));
         setLatencySamples (pendingLatency.load());
         masterSm.reset (sr, 0.05);
-        chorus.prepare (sr); delay.prepare (sr); reverb.prepare (sr, block);
+        chorus.prepare (sr); delay.prepare (sr); reverb.prepare (sr, block); rebuildIr();
         for (int c = 0; c < 2; ++c) { busCap[c].reset(); outCap[c].reset(); }
         capType = -1;
         tmpL.assign ((size_t) block + 16, 0.0f); tmpR.assign ((size_t) block + 16, 0.0f);
@@ -277,20 +292,137 @@ public:
     void handleAsyncUpdate() override
     {
         setLatencySamples (pendingLatency.load());
-        // a reverb type chosen by hand: its 480L program's decay, pre-delay and damping onto the knobs
-        const int t = (int) G (P_rvtype);
-        if (knownRvType >= 0 && t != knownRvType) {
-            knownRvType = t;
-            auto set = [this] (const char* id, double val) { if (auto* rp = apvts.getParameter (id)) { rp->beginChangeGesture(); rp->setValueNotifyingHost (rp->convertTo0to1 ((float) val)); rp->endChangeGesture(); } };
-            set ("rvdecay", obm::revDefaultDecay (t)); set ("rvpre", obm::revDefaultPre (t)); set ("rvdamp", obm::revDefaultDamp (t)); set ("rvsize", 100.0);
-        } else if (knownRvType < 0) knownRvType = t;
     }
-    struct RvListener : AudioProcessorValueTreeState::Listener
+
+    // ---------------------------------------------------------------- the reverb's impulse responses
+    // side 0: LEFT (or the one stereo / mono file), side 1: RIGHT. Kept by path in the session and in user presets.
+    String irPath[2]; AudioBuffer<float> irFile[2]; double irRate[2] { 48000, 48000 };
+    String irInfo; std::atomic<int> irSerial { 0 }; double builtLen = -1;
+    AudioFormatManager irFormats;
+    static constexpr double kIrMax = 15.0;
+    bool loadIr (int side, const File& f)
     {
-        OBProcessor& o; explicit RvListener (OBProcessor& p) : o (p) {}
-        void parameterChanged (const String&, float) override { o.triggerAsyncUpdate(); }
-    } rvListener { *this };
-    int knownRvType = -1;
+        side = jlimit (0, 1, side);
+        std::unique_ptr<AudioFormatReader> rd (irFormats.createReaderFor (f));
+        if (rd == nullptr || rd->lengthInSamples < 8) return false;
+        const int n = (int) std::min<int64> (rd->lengthInSamples, (int64) (kIrMax * rd->sampleRate) + 1);
+        AudioBuffer<float> b ((int) jlimit (1u, 2u, rd->numChannels), n);
+        rd->read (&b, 0, n, 0, true, b.getNumChannels() > 1);
+        irFile[side] = std::move (b); irRate[side] = rd->sampleRate; irPath[side] = f.getFullPathName();
+        // the length of the file onto LENGTH (shorter files keep their own end)
+        double len = n / irRate[side];
+        if (! irFile[1 - side].hasBeenCleared() && irFile[1 - side].getNumSamples() > 0) len = jmax (len, irFile[1 - side].getNumSamples() / irRate[1 - side]);
+        if (auto* rp = apvts.getParameter ("rvdecay")) { rp->beginChangeGesture(); rp->setValueNotifyingHost (rp->convertTo0to1 ((float) jlimit (0.3, kIrMax, len))); rp->endChangeGesture(); }
+        rebuildIr();
+        return true;
+    }
+    void clearIr (int side)
+    {
+        if (side < 0) { for (int s = 0; s < 2; ++s) { irFile[s].setSize (0, 0); irPath[s].clear(); } }
+        else { irFile[side].setSize (0, 0); irPath[side].clear(); }
+        rebuildIr();
+    }
+    bool hasIr (int side) const { return irFile[side].getNumSamples() > 0; }
+    // loads the paths a session or preset names (a missing file: the built-in room, the path kept)
+    void setIrPaths (const String& l, const String& r)
+    {
+        for (int s = 0; s < 2; ++s) {
+            const String p = s == 0 ? l : r;
+            irFile[s].setSize (0, 0); irPath[s] = p;
+            if (p.isNotEmpty()) {
+                const File f (p);
+                std::unique_ptr<AudioFormatReader> rd (f.existsAsFile() ? irFormats.createReaderFor (f) : nullptr);
+                if (rd != nullptr && rd->lengthInSamples >= 8) {
+                    const int n = (int) std::min<int64> (rd->lengthInSamples, (int64) (kIrMax * rd->sampleRate) + 1);
+                    AudioBuffer<float> b ((int) jlimit (1u, 2u, rd->numChannels), n);
+                    rd->read (&b, 0, n, 0, true, b.getNumChannels() > 1);
+                    irFile[s] = std::move (b); irRate[s] = rd->sampleRate;
+                }
+            }
+        }
+        rebuildIr();
+    }
+    // builds the four paths (LL, LR, RL, RR), shortened to LENGTH, matched in energy, and hands them over
+    void rebuildIr()
+    {
+        const double len = jlimit (0.3, kIrMax, (double) g[P_rvdecay]->load());
+        builtLen = len;
+        const bool hl = hasIr (0), hr = hasIr (1);
+        AudioBuffer<float> ir; double rate = fsHost > 0 ? fsHost : 48000.0;
+        String info;
+        if (! hl && ! hr) {
+            auto b = obm::builtinIr (rate, len);
+            ir.setSize (4, b.getNumSamples()); ir.clear();
+            ir.copyFrom (0, 0, b, 0, 0, b.getNumSamples()); ir.copyFrom (3, 0, b, 1, 0, b.getNumSamples());
+            info = "BUILT-IN ROOM";
+        } else {
+            const int a = hl ? 0 : 1, c = hl && hr ? 1 : -1;
+            rate = irRate[a];
+            const int n = jmax (irFile[a].getNumSamples(), c >= 0 ? (int) std::ceil (irFile[c].getNumSamples() * rate / irRate[c]) : 0);
+            ir.setSize (4, n); ir.clear();
+            const auto& A = irFile[a];
+            if (c < 0) {
+                // one file: stereo = left to left, right to right; mono = the same on both sides
+                ir.copyFrom (0, 0, A, 0, 0, A.getNumSamples());
+                ir.copyFrom (3, 0, A, A.getNumChannels() > 1 ? 1 : 0, 0, A.getNumSamples());
+                info = String (A.getNumChannels() > 1 ? "STEREO" : "MONO");
+            } else {
+                // two files: each a stereo pair (true stereo) or mono (one side each). A second file at another
+                // rate is resampled to the first's (linear, it is only a reverb tail)
+                AudioBuffer<float> B = irFile[c];
+                if (std::abs (irRate[c] - rate) > 0.5) {
+                    const double ratio = irRate[c] / rate; const int nb = (int) (B.getNumSamples() / ratio);
+                    AudioBuffer<float> rs (B.getNumChannels(), nb);
+                    for (int ch = 0; ch < B.getNumChannels(); ++ch)
+                        for (int i = 0; i < nb; ++i) { const double x = i * ratio; const int k = (int) x; const float fr = (float) (x - k);
+                            rs.setSample (ch, i, B.getSample (ch, jmin (k, B.getNumSamples() - 1)) * (1.0f - fr) + B.getSample (ch, jmin (k + 1, B.getNumSamples() - 1)) * fr); }
+                    B = std::move (rs);
+                }
+                const bool ts = A.getNumChannels() > 1 || B.getNumChannels() > 1;
+                ir.copyFrom (0, 0, A, 0, 0, A.getNumSamples());
+                if (A.getNumChannels() > 1) ir.copyFrom (1, 0, A, 1, 0, A.getNumSamples());
+                if (B.getNumChannels() > 1) ir.copyFrom (2, 0, B, 0, 0, jmin (n, B.getNumSamples()));
+                ir.copyFrom (3, 0, B, B.getNumChannels() > 1 ? 1 : 0, 0, jmin (n, B.getNumSamples()));
+                info = ts ? "TRUE STEREO (L + R)" : "DUAL MONO (L + R)";
+            }
+            // LENGTH: a smooth fade over the last quarter, when it is shorter than the file
+            const int keep = (int) (len * rate);
+            if (keep < ir.getNumSamples()) {
+                const int fl = jmax (1, keep / 4);
+                for (int ch = 0; ch < 4; ++ch) { auto* d = ir.getWritePointer (ch);
+                    for (int i = 0; i < fl; ++i) d[keep - fl + i] *= (float) (0.5 + 0.5 * std::cos (MathConstants<double>::pi * (i + 1) / fl)); }
+                ir.setSize (4, keep, true);
+            }
+            info << "  -  " << String (ir.getNumSamples() / rate, 2) << " s  -  " << String (rate / 1000.0, 1) << " kHz";
+        }
+        // matched in energy: each output side carries the same energy (from both inputs together), whatever the file
+        double eL = 0, eR = 0;
+        for (int i = 0; i < ir.getNumSamples(); ++i) {
+            const double a0 = ir.getSample (0, i), a1 = ir.getSample (1, i), a2 = ir.getSample (2, i), a3 = ir.getSample (3, i);
+            eL += a0 * a0 + a2 * a2; eR += a1 * a1 + a3 * a3;
+        }
+        const double e = jmax (eL, eR, 1e-12);
+        ir.applyGain ((float) std::sqrt (1.0 / e));
+        reverb.load (ir, rate);
+        irInfo = info; ++irSerial;
+    }
+    struct LenWatch : Timer
+    {
+        OBProcessor& o; explicit LenWatch (OBProcessor& p) : o (p) {}
+        void timerCallback() override
+        {
+            const double len = jlimit (0.3, kIrMax, (double) o.g[P_rvdecay]->load());
+            if (std::abs (len - o.builtLen) > 0.005 * len) o.rebuildIr();
+        }
+    } lenWatch { *this };
+    obm::EqSettings eqNow() const
+    {
+        obm::EqSettings e; e.on = g[P_rveqon]->load() > 0.5f;
+        e.t1 = (int) g[P_rveq1t]->load(); e.t4 = (int) g[P_rveq4t]->load();
+        const int f[4] = { P_rveq1f, P_rveq2f, P_rveq3f, P_rveq4f }, gg[4] = { P_rveq1g, P_rveq2g, P_rveq3g, P_rveq4g }, q[4] = { P_rveq1q, P_rveq2q, P_rveq3q, P_rveq4q };
+        for (int b = 0; b < 4; ++b) { e.f[b] = g[f[b]]->load(); e.g[b] = g[gg[b]]->load(); e.q[b] = g[q[b]]->load(); }
+        return e;
+    }
     // SETTINGS > HARDWARE: every voice card rebuilt with the chosen circuit
     void applyHardware()
     {
@@ -378,7 +510,7 @@ public:
             delay.process (L, R, n, ms, g[P_dlfb]->load() * 0.01, g[P_dltone]->load(), g[P_dlping]->load() > 0.5f, mixOf (g[P_dlmix]->load(), fxMod[1]));
         }
         if (g[P_rvon]->load() > 0.5f)
-            reverb.process (L, R, n, (int) G (P_rvtype), g[P_rvdecay]->load(), g[P_rvsize]->load() * 0.01, g[P_rvpre]->load(), g[P_rvdamp]->load(), mixOf (g[P_rvmix]->load(), fxMod[2]));
+            reverb.process (L, R, n, g[P_rvpre]->load(), mixOf (g[P_rvmix]->load(), fxMod[2]), eqNow());
         // output stage: line driver and its coupling caps
         for (int i = 0; i < n; ++i) { L[i] = (float) outCap[0].process (obm::lineAmp (L[i])); R[i] = (float) outCap[1].process (obm::lineAmp (R[i])); }
         masterSm.setTargetValue (Decibels::decibelsToGain (g[P_master]->load()));
@@ -395,6 +527,7 @@ public:
     void getStateInformation (MemoryBlock& d) override
     {
         auto st = apvts.copyState(); st.setProperty ("preset", presetName, nullptr); st.setProperty ("fmt", 2, nullptr);
+        st.setProperty ("irL", irPath[0], nullptr); st.setProperty ("irR", irPath[1], nullptr);
         if (auto x = st.createXml()) copyXmlToBinary (*x, d);
     }
     void setStateInformation (const void* d, int s) override
@@ -402,7 +535,6 @@ public:
         if (auto x = getXmlFromBinary (d, s)) if (x->hasTagName (apvts.state.getType())) {
             auto st = ValueTree::fromXml (*x); presetName = st.getProperty ("preset", "").toString();
             const bool legacy = ! st.hasProperty ("fmt");
-            knownRvType = -1;
             apvts.replaceState (st);
             if (legacy) {                       // a session from the OBM-8: its matrix amounts in the old scales
                 std::map<String, float> v;
@@ -410,7 +542,7 @@ public:
                 convertLegacy (v);
                 for (int sl = 0; sl < obm::kSlots; ++sl) if (auto* rp = apvts.getParameter (mid (sl, "amt"))) rp->setValueNotifyingHost (rp->convertTo0to1 (v[mid (sl, "amt")]));
             }
-            knownRvType = (int) G (P_rvtype);
+            setIrPaths (st.getProperty ("irL", "").toString(), st.getProperty ("irR", "").toString());
         }
     }
 
@@ -455,7 +587,6 @@ public:
             v[tok.substring (0, eq)] = tok.substring (eq + 1).getFloatValue();
         }
         if (v.find ("fmt") == v.end()) convertLegacy (v);
-        knownRvType = v.count ("rvtype") ? (int) v["rvtype"] : obm::RvHall;     // the preset's own reverb settings stay
         for (auto* p : getParameters())
             if (auto* rp = dynamic_cast<RangedAudioParameter*> (p)) {
                 const String id = rp->getParameterID();
@@ -470,6 +601,7 @@ public:
         const auto& all = obpresets::list();
         if (i < 0 || i >= (int) all.size()) return;
         applyValues (all[(size_t) i].values, all[(size_t) i].name);
+        setIrPaths ({}, {});                                         // the factory presets use the built-in room
     }
     // user presets: one text file each in Documents/BD Plugins/OBM-32/Presets
     static File userDir() { return obmDataDir().getChildFile ("Presets"); }
@@ -497,7 +629,11 @@ public:
         const String name = File::createLegalFileName (rawName.trim());
         if (name.isEmpty()) return false;
         userDir().createDirectory();
-        const bool ok = userDir().getChildFile (name + ".obm8").replaceWithText (currentValues() + (lookXml.isNotEmpty() ? "\n" + lookXml : String()));
+        String txt = currentValues();
+        if (irPath[0].isNotEmpty()) txt << "\nirL=" << irPath[0];
+        if (irPath[1].isNotEmpty()) txt << "\nirR=" << irPath[1];
+        if (lookXml.isNotEmpty()) txt << "\n" << lookXml;
+        const bool ok = userDir().getChildFile (name + ".obm8").replaceWithText (txt);
         if (ok) presetName = name;
         return ok;
     }
@@ -507,7 +643,15 @@ public:
         if (! f.existsAsFile()) return;
         const String txt = f.loadFileAsString();
         applyValues (txt, name);
-        const String look = txt.fromFirstOccurrenceOf ("\n", false, false).trim();
+        // after the values: the reverb's IR files, then the theme
+        String irl, irr, rest;
+        for (auto& line : StringArray::fromLines (txt.fromFirstOccurrenceOf ("\n", false, false))) {
+            if (line.startsWith ("irL=")) irl = line.substring (4).trim();
+            else if (line.startsWith ("irR=")) irr = line.substring (4).trim();
+            else rest << line << "\n";
+        }
+        setIrPaths (irl, irr);
+        const String look = rest.trim();
         if (look.startsWithChar ('<')) { pendingLook = look; ++lookSerial; }
     }
     String pendingLook; std::atomic<int> lookSerial { 0 };      // a preset's theme, for the editor to apply
@@ -784,6 +928,6 @@ private:
     obm::Stage busStage, outStage;
     SmoothedValue<float, ValueSmoothingTypes::Multiplicative> masterSm { 1.0f };
     obm::Cap busCap[2], outCap[2];
-    obm::ChorusFlanger chorus; obm::Delay delay; obm::Reverb reverb;
+    obm::ChorusFlanger chorus; obm::Delay delay; obm::IrReverb reverb;
     std::vector<float> tmpL, tmpR;
 };
