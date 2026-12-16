@@ -266,7 +266,7 @@ public:
             osArr[i] = std::make_unique<dsp::Oversampling<float>> (2, (size_t) (i + 1), dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true);
             osArr[i]->initProcessing ((size_t) block);
         }
-        for (auto& v : voices) { v.flt.reset(); v.inLp.reset(); v.fenv.kill(); v.aenv.kill(); v.note = -1; v.zone = -1; v.capS = 0; }
+        for (auto& v : voices) { v.flt.reset(); v.fenv.kill(); v.aenv.kill(); v.note = -1; v.zone = -1; v.capS = 0; }
         osIdx = -1; hwKey = -1; volSt = mstSt = -1;
         applyOversampling (jlimit (0, 2, (int) G (P_osq)));
         setLatencySamples (pendingLatency.load());
@@ -284,7 +284,7 @@ public:
     {
         osIdx = idx; osF = 1 << (idx + 1); os = osArr[idx].get(); os->reset();
         hwKey = -1; applyHardware();
-        for (auto& v : voices) { v.flt.reset(); v.inLp.reset(); v.capS = 0; v.tickLeft = -1; }
+        for (auto& v : voices) { v.flt.reset(); v.capS = 0; v.tickLeft = -1; }
         capType = -1; volSt = -1;
         pendingLatency.store ((int) std::round (os->getLatencyInSamples()));
         triggerAsyncUpdate();
@@ -298,6 +298,7 @@ public:
     // side 0: LEFT (or the one stereo / mono file), side 1: RIGHT. Kept by path in the session and in user presets.
     String irPath[2]; AudioBuffer<float> irFile[2]; double irRate[2] { 48000, 48000 };
     String irInfo; std::atomic<int> irSerial { 0 }; double builtLen = -1;
+    AudioBuffer<float> irRs[2]; double rsRate[2] { 0, 0 }; String rsPath[2]; int rsLen[2] { 0, 0 };
     AudioFormatManager irFormats;
     static constexpr double kIrMax = 15.0;
     bool loadIr (int side, const File& f)
@@ -315,6 +316,86 @@ public:
         if (auto* rp = apvts.getParameter ("rvdecay")) { rp->beginChangeGesture(); rp->setValueNotifyingHost (rp->convertTo0to1 ((float) jlimit (0.3, kIrMax, len))); rp->endChangeGesture(); }
         rebuildIr();
         return true;
+    }
+    // one place to load: a file; if its name ends in L or R (" L", "_L", "-L", "(L)", "LEFT"...) and its partner is
+    // in the same folder, the two are loaded as a pair (true stereo for two stereo files)
+    static bool splitLR (const String& stem, String& key, int& side)
+    {
+        const String lo = stem.toLowerCase().trimEnd();
+        static const char* seps[] = { " ", "_", "-", "." };
+        static const char* toks[2][2] = { { "l", "left" }, { "r", "right" } };
+        for (int sd = 0; sd < 2; ++sd)
+            for (auto* t : toks[sd]) {
+                for (auto* sp : seps) if (lo.endsWith (String (sp) + t)) { key = lo.dropLastCharacters ((int) strlen (t) + 1).trimEnd(); side = sd; return key.isNotEmpty(); }
+                for (auto* br : { "()", "[]" }) {
+                    const String b = String::charToString ((juce_wchar) br[0]) + t + String::charToString ((juce_wchar) br[1]);
+                    if (lo.endsWith (b)) { key = lo.dropLastCharacters (b.length()).trimEnd(); side = sd; return key.isNotEmpty(); }
+                }
+            }
+        return false;
+    }
+    // the folder's IRs in order, a pair counting as one: { left (or the one file), right (or none) }
+    static std::vector<std::pair<File, File>> irEntries (const File& dir)
+    {
+        auto files = dir.findChildFiles (File::findFiles, false, "*.wav;*.aif;*.aiff;*.flac;*.ogg");
+        std::sort (files.begin(), files.end(), [] (const File& a, const File& b) { return a.getFileName().compareNatural (b.getFileName()) < 0; });
+        std::vector<std::pair<File, File>> out; std::map<String, size_t> pairAt;
+        for (auto& f : files) {
+            String key; int side = 0;
+            if (splitLR (f.getFileNameWithoutExtension(), key, side)) {
+                key << "|" << f.getFileExtension().toLowerCase();
+                auto it = pairAt.find (key);
+                if (it == pairAt.end()) { pairAt[key] = out.size(); out.push_back (side == 0 ? std::make_pair (f, File()) : std::make_pair (File(), f)); }
+                else { auto& e = out[it->second]; (side == 0 ? e.first : e.second) = f; }
+            } else out.push_back ({ f, File() });
+        }
+        for (auto& e : out) if (e.first == File()) std::swap (e.first, e.second);   // a lone R file: as one file
+        return out;
+    }
+    bool readIr (int side, const File& f)
+    {
+        std::unique_ptr<AudioFormatReader> rd (f.existsAsFile() ? irFormats.createReaderFor (f) : nullptr);
+        if (rd == nullptr || rd->lengthInSamples < 8) return false;
+        const int n = (int) std::min<int64> (rd->lengthInSamples, (int64) (kIrMax * rd->sampleRate) + 1);
+        AudioBuffer<float> b ((int) jlimit (1u, 2u, rd->numChannels), n);
+        rd->read (&b, 0, n, 0, true, b.getNumChannels() > 1);
+        irFile[side] = std::move (b); irRate[side] = rd->sampleRate; irPath[side] = f.getFullPathName();
+        return true;
+    }
+    bool loadIrEntry (const File& l, const File& r)
+    {
+        AudioBuffer<float> keep[2] { irFile[0], irFile[1] }; const String kp[2] { irPath[0], irPath[1] }; const double kr[2] { irRate[0], irRate[1] };
+        irFile[1].setSize (0, 0); irPath[1].clear();
+        if (! readIr (0, l) || (r != File() && ! readIr (1, r))) {
+            for (int s = 0; s < 2; ++s) { irFile[s] = keep[s]; irPath[s] = kp[s]; irRate[s] = kr[s]; }
+            return false;
+        }
+        double len = irFile[0].getNumSamples() / irRate[0];
+        if (hasIr (1)) len = jmax (len, irFile[1].getNumSamples() / irRate[1]);
+        if (auto* rp = apvts.getParameter ("rvdecay")) { rp->beginChangeGesture(); rp->setValueNotifyingHost (rp->convertTo0to1 ((float) jlimit (0.3, kIrMax, len))); rp->endChangeGesture(); }
+        rebuildIr();
+        return true;
+    }
+    bool loadIrFile (const File& f)
+    {
+        for (auto& e : irEntries (f.getParentDirectory()))
+            if (e.first == f || e.second == f) return loadIrEntry (e.first, e.second);
+        return loadIrEntry (f, File());
+    }
+    // < >: the next or previous IR (or pair) in the folder of the one in use
+    bool stepIr (int dir)
+    {
+        if (irPath[0].isEmpty()) return false;
+        const File cur (irPath[0]);
+        auto es = irEntries (cur.getParentDirectory());
+        if (es.empty()) return false;
+        int at = -1;
+        for (int i = 0; i < (int) es.size(); ++i) if (es[(size_t) i].first == cur || es[(size_t) i].second == cur) at = i;
+        for (int tries = 0; tries < (int) es.size(); ++tries) {
+            at = (at + dir + (int) es.size()) % (int) es.size();
+            if (loadIrEntry (es[(size_t) at].first, es[(size_t) at].second)) return true;
+        }
+        return false;
     }
     void clearIr (int side)
     {
@@ -357,27 +438,22 @@ public:
             info = "BUILT-IN ROOM";
         } else {
             const int a = hl ? 0 : 1, c = hl && hr ? 1 : -1;
-            rate = irRate[a];
-            const int n = jmax (irFile[a].getNumSamples(), c >= 0 ? (int) std::ceil (irFile[c].getNumSamples() * rate / irRate[c]) : 0);
+            // every file at the plugin's own rate, by a windowed-sinc resampler (kept until the file or rate changes)
+            for (int sd = 0; sd < 2; ++sd)
+                if (hasIr (sd) && (rsRate[sd] != rate || rsPath[sd] != irPath[sd] || rsLen[sd] != irFile[sd].getNumSamples())) {
+                    irRs[sd] = obm::resampleSinc (irFile[sd], irRate[sd], rate); rsRate[sd] = rate; rsPath[sd] = irPath[sd]; rsLen[sd] = irFile[sd].getNumSamples();
+                }
+            const int n = jmax (irRs[a].getNumSamples(), c >= 0 ? irRs[c].getNumSamples() : 0);
             ir.setSize (4, n); ir.clear();
-            const auto& A = irFile[a];
+            const auto& A = irRs[a];
             if (c < 0) {
                 // one file: stereo = left to left, right to right; mono = the same on both sides
                 ir.copyFrom (0, 0, A, 0, 0, A.getNumSamples());
                 ir.copyFrom (3, 0, A, A.getNumChannels() > 1 ? 1 : 0, 0, A.getNumSamples());
                 info = String (A.getNumChannels() > 1 ? "STEREO" : "MONO");
             } else {
-                // two files: each a stereo pair (true stereo) or mono (one side each). A second file at another
-                // rate is resampled to the first's (linear, it is only a reverb tail)
-                AudioBuffer<float> B = irFile[c];
-                if (std::abs (irRate[c] - rate) > 0.5) {
-                    const double ratio = irRate[c] / rate; const int nb = (int) (B.getNumSamples() / ratio);
-                    AudioBuffer<float> rs (B.getNumChannels(), nb);
-                    for (int ch = 0; ch < B.getNumChannels(); ++ch)
-                        for (int i = 0; i < nb; ++i) { const double x = i * ratio; const int k = (int) x; const float fr = (float) (x - k);
-                            rs.setSample (ch, i, B.getSample (ch, jmin (k, B.getNumSamples() - 1)) * (1.0f - fr) + B.getSample (ch, jmin (k + 1, B.getNumSamples() - 1)) * fr); }
-                    B = std::move (rs);
-                }
+                // two files: each a stereo pair (true stereo) or mono (one side each)
+                const auto& B = irRs[c];
                 const bool ts = A.getNumChannels() > 1 || B.getNumChannels() > 1;
                 ir.copyFrom (0, 0, A, 0, 0, A.getNumSamples());
                 if (A.getNumChannels() > 1) ir.copyFrom (1, 0, A, 1, 0, A.getNumSamples());
@@ -393,7 +469,7 @@ public:
                     for (int i = 0; i < fl; ++i) d[keep - fl + i] *= (float) (0.5 + 0.5 * std::cos (MathConstants<double>::pi * (i + 1) / fl)); }
                 ir.setSize (4, keep, true);
             }
-            info << "  -  " << String (ir.getNumSamples() / rate, 2) << " s  -  " << String (rate / 1000.0, 1) << " kHz";
+            info << "  -  " << String (ir.getNumSamples() / rate, 2) << " s  -  " << String (irRate[a] / 1000.0, 1) << " kHz file";
         }
         // matched in energy: each output side carries the same energy (from both inputs together), whatever the file
         double eL = 0, eR = 0;

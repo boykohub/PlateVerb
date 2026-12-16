@@ -13,7 +13,7 @@
 #pragma once
 #define OBM_HAS_IRVERB 1
 #ifndef OBM_RV_HEAD
-#define OBM_RV_HEAD 1024
+#define OBM_RV_HEAD 4096
 #endif
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_dsp/juce_dsp.h>
@@ -78,6 +78,38 @@ struct EqBand
 
 struct EqSettings { bool on = false; int t1 = EqShelf, t4 = EqShelf; double f[4] { 100, 400, 2500, 8000 }, g[4] {}, q[4] { 0.71, 1.0, 1.0, 0.71 }; };
 inline int eqKind (const EqSettings& s, int b) { return b == 0 ? (s.t1 == EqShelf ? 0 : 1) : (b == 3 ? (s.t4 == EqShelf ? 2 : 1) : 1); }
+
+// an IR to another rate: windowed sinc (Kaiser, 32 zero crossings each side), band-limited when going down
+inline double besselI0 (double x) { double s = 1, t = 1; for (int k = 1; k < 40; ++k) { t *= (x / (2.0 * k)) * (x / (2.0 * k)); s += t; if (t < 1e-12 * s) break; } return s; }
+inline juce::AudioBuffer<float> resampleSinc (const juce::AudioBuffer<float>& in, double from, double to)
+{
+    if (std::abs (from - to) < 0.5 || in.getNumSamples() == 0) return in;
+    const double ratio = from / to, cut = std::min (1.0, to / from) * 0.96;
+    const int nIn = in.getNumSamples(), nOut = (int) std::ceil (nIn / ratio);
+    const double W = 32.0 / cut;                                   // the window's half-width, in input samples
+    const double beta = 8.6, i0b = besselI0 (beta), pi = juce::MathConstants<double>::pi;
+    // the kernel in a table, 512 steps per input sample (linear between)
+    const int res = 512, half = (int) std::ceil (W * res) + 2;
+    std::vector<float> tab ((size_t) half + 2);
+    for (int j = 0; j < (int) tab.size(); ++j) {
+        const double d = (double) j / res, r = std::min (1.0, d / W);
+        const double sn = d < 1e-9 ? 1.0 : std::sin (pi * cut * d) / (pi * cut * d);
+        tab[(size_t) j] = (float) (cut * sn * besselI0 (beta * std::sqrt (std::max (0.0, 1.0 - r * r))) / i0b);
+    }
+    auto ker = [&] (double d) { d = std::abs (d) * res; const int j = (int) d; if (j >= half) return 0.0f; const float f = (float) (d - j); return tab[(size_t) j] + (tab[(size_t) j + 1] - tab[(size_t) j]) * f; };
+    juce::AudioBuffer<float> out (in.getNumChannels(), nOut);
+    std::vector<float> w;
+    for (int i = 0; i < nOut; ++i) {
+        const double t = i * ratio; const int lo = std::max (0, (int) std::ceil (t - W)), hi = std::min (nIn - 1, (int) std::floor (t + W));
+        w.clear(); for (int k = lo; k <= hi; ++k) w.push_back (ker (t - k));
+        for (int c = 0; c < in.getNumChannels(); ++c) {
+            const float* x = in.getReadPointer (c) + lo; float acc = 0;
+            for (size_t j = 0; j < w.size(); ++j) acc += x[j] * w[j];
+            out.setSample (c, i, acc);
+        }
+    }
+    return out;
+}
 
 // the built-in room: decorrelated noise, a few early reflections, a tail that darkens as it decays (RT60 = len)
 inline juce::AudioBuffer<float> builtinIr (double fs, double len)

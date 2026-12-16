@@ -951,14 +951,6 @@ public:
         const char* fx[2] = { "bbdbw", "bbdnoise" };
         for (int i = 0; i < 2; ++i) { addChildComponent (fxBox[i]); at.box (fxBox[i], fx[i]); }
         // REVERB: the IR files and the EQ
-        irLoad[0].setButtonText ("LOAD"); irLoad[1].setButtonText ("LOAD"); irClear[0].setButtonText ("CLEAR"); irClear[1].setButtonText ("CLEAR");
-        irBuiltin.setButtonText ("BUILT-IN ROOM");
-        for (int i = 0; i < 2; ++i) {
-            addChildComponent (irLoad[i]); addChildComponent (irClear[i]);
-            irLoad[i].onClick = [this, i] { if (onChooseIr) onChooseIr (i); };
-            irClear[i].onClick = [this, i] { proc.clearIr (i); repaint(); };
-        }
-        addChildComponent (irBuiltin); irBuiltin.onClick = [this] { proc.clearIr (-1); repaint(); };
         eqOn.setButtonText ("EQ ON"); addChildComponent (eqOn); at.toggle (eqOn, "rveqon");
         addChildComponent (eqType[0]); at.box (eqType[0], "rveq1t"); addChildComponent (eqType[1]); at.box (eqType[1], "rveq4t");
         auto& R = proc.apvts;
@@ -992,7 +984,7 @@ public:
         for (auto& b : hwBox) b.setVisible (hw);
         shownFt = -1; updateMatch();
         for (auto& b : fxBox) b.setVisible (fx);
-        for (Component* c : std::initializer_list<Component*> { &irLoad[0], &irLoad[1], &irClear[0], &irClear[1], &irBuiltin, &eqOn, &eqType[0], &eqType[1], &curve }) c->setVisible (rv);
+        for (Component* c : std::initializer_list<Component*> { &eqOn, &eqType[0], &eqType[1], &curve }) c->setVisible (rv);
         for (int b = 0; b < 4; ++b) for (auto* k : { &eqF[b], &eqG[b], &eqQ[b] }) k->setVisible (rv);
         refresh();
         repaint();
@@ -1070,18 +1062,17 @@ public:
                 g.drawFittedText (t, r.reduced (10, 0), Justification::centredLeft, 1, 0.8f);
             };
             g.setFont (uiFont (11.0f, 2)); g.setColour (L.dim);
-            lab ("LEFT  -  OR THE ONE FILE (STEREO OR MONO)", { irFileR[0].getX(), irFileR[0].getY() - 20, 420, 18 });
-            lab ("RIGHT  -  FOR A PAIR OF FILES", { irFileR[1].getX(), irFileR[1].getY() - 20, 420, 18 });
-            file (0, irFileR[0]); file (1, irFileR[1]);
+            lab ("IMPULSE RESPONSE IN USE  -  LOAD IT, AND < >, ON THE PANEL", { irFileR[0].getX(), irFileR[0].getY() - 20, 480, 18 });
+            file (0, irFileR[0]); if (P.hasIr (1)) file (1, irFileR[1]);
             g.setFont (uiFont (12.0f, 2)); g.setColour (L.text);
-            g.drawText (P.irInfo, irBuiltin.getRight() + 14, irBuiltin.getY(), 360, irBuiltin.getHeight(), Justification::centredLeft, false);
+            g.drawText (P.irInfo, irFileR[0].getX(), irFileR[1].getBottom() + 10, 480, 22, Justification::centredLeft, false);
             g.setFont (uiFont (11.0f, 1)); g.setColour (L.text.withAlpha (0.9f));
-            g.drawFittedText ("One stereo file: its left channel for the left side, its right for the right. One mono file: the same on both sides. "
-                              "A pair: LEFT and RIGHT files. Two stereo files are a true-stereo pair (the LEFT file is the room's answer to the left input, "
-                              "in both outputs; the RIGHT file to the right input). Two mono files: the left input through LEFT, the right through RIGHT. "
-                              "WAV, AIFF, FLAC or OGG, any rate, up to 15 s. Every IR is matched in energy - all equally loud. "
-                              "LENGTH (on the panel) shortens the tail with a smooth fade; loading a file sets it to the file's length.",
-                              Rectangle<int> (irFileR[0].getX(), irBuiltin.getBottom() + 14, 500, 140), Justification::topLeft, 9, 1.0f);
+            g.drawFittedText ("Load one file. If its name ends in L or R (\"Hall L\", \"Hall_R\", \"Hall (L)\", \"Hall Left\"...) and its partner is in the same folder, "
+                              "both load as a pair: two stereo files are true stereo (the L file is the room's answer to the left input, the R file to the right), "
+                              "two mono files one per side. One stereo file: left to left, right to right. One mono file: both sides. "
+                              "< > step through the folder, a pair counting as one. WAV, AIFF, FLAC or OGG, any rate, up to 15 s. "
+                              "Every IR is matched in energy - all equally loud. LENGTH shortens the tail with a smooth fade.",
+                              Rectangle<int> (irFileR[0].getX(), irFileR[1].getBottom() + 40, 500, 150), Justification::topLeft, 10, 1.0f);
             g.setFont (uiFont (11.0f, 2)); g.setColour (L.dim);
             lab ("REVERB EQ  -  DRAG A POINT, THE WHEEL FOR ITS Q, DOUBLE-CLICK FOR 0 dB", { curve.getX(), curve.getY() - 20, 600, 18 });
             static const char* bn[4] = { "1  LOW", "2  LOW MID", "3  HIGH MID", "4  HIGH" };
@@ -1138,11 +1129,8 @@ public:
         for (int i = 0; i < 2; ++i) fxBox[i].setBounds (x0 + 4, y0 + 38 + i * 110, 270, 28);
         // REVERB: the files on the left, the EQ curve on the right, the four bands' knobs underneath
         for (int i = 0; i < 2; ++i) {
-            irFileR[i] = { x0 + 4, y0 + 38 + i * 64, 330, 28 };
-            irLoad[i].setBounds (irFileR[i].getRight() + 8, irFileR[i].getY() + 2, 64, 24);
-            irClear[i].setBounds (irLoad[i].getRight() + 6, irFileR[i].getY() + 2, 64, 24);
+            irFileR[i] = { x0 + 4, y0 + 38 + i * 34, 480, 28 };
         }
-        irBuiltin.setBounds (x0 + 4, y0 + 150, 130, 24);
         const int cx = x0 + 560;
         curve.setBounds (cx, y0 + 38, box.getRight() - 20 - cx, 210);
         eqOn.setBounds (curve.getRight() - 74, y0 + 10, 74, 22);
@@ -1159,7 +1147,7 @@ public:
 private:
     OBProcessor& proc; Attach at; int tab = 0; bool syncing = false;
     Word tabKey[5], saveTheme, delTheme, eyeKey, surfKey[kSurfaces], resetLook;
-    Word irLoad[2], irClear[2], irBuiltin, eqOn; Box eqType[2]; Knob eqF[4], eqG[4], eqQ[4]; EqCurve curve { proc.apvts }; Rectangle<int> irFileR[2];
+    Word eqOn; Box eqType[2]; Knob eqF[4], eqG[4], eqQ[4]; EqCurve curve { proc.apvts }; Rectangle<int> irFileR[2];
     ThemeList themes; GradientBar bar; ColourChip stopChip; Knob angle, amount; Box material; SurfacePreview preview;
     OwnedArray<ColourChip> palette, recent, lookChips;
     Slider textSize; Box hwBox[10], fxBox[2]; int shownFt = -1;
@@ -1493,6 +1481,11 @@ public:
         content.addAndMakeVisible (fxType); at.box (fxType, "fxmodtype");
         content.addAndMakeVisible (irBox); irBox.setTooltip ("The reverb's impulse response: load a file (or a LEFT and RIGHT pair), or the built-in room");
         irBox.onClick = [this] { irMenu(); }; refreshIrBox();
+        for (int d = 0; d < 2; ++d) {
+            content.addAndMakeVisible (irStep[d]); irStep[d].setButtonText (d ? ">" : "<");
+            irStep[d].setTooltip (d ? "The next IR in the folder (a pair counts as one)" : "The previous IR in the folder (a pair counts as one)");
+            irStep[d].onClick = [this, d] { proc.stepIr (d ? 1 : -1); refreshIrBox(); settings.repaint(); };
+        }
         dlSync.setButtonText ("SYNC"); dlPing.setButtonText ("PING-PONG"); word (dlSync, "dlsync"); word (dlPing, "dlping");
         auto& R = proc.apvts;
         auto rangeOf = [&R] (const char* id) { return R.getParameterRange (id); };
@@ -1554,20 +1547,21 @@ public:
     void refreshIrBox()
     {
         shownIrSerial = proc.irSerial.load();
-        irBox.text = proc.hasIr (0) || proc.hasIr (1) ? File (proc.irPath[proc.hasIr (0) ? 0 : 1]).getFileNameWithoutExtension() + (proc.hasIr (0) && proc.hasIr (1) ? "  + R" : "")
+        String pk; int sd = 0;
+        const String nm = File (proc.irPath[0]).getFileNameWithoutExtension();
+        irBox.text = proc.hasIr (0) ? (proc.hasIr (1) && OBProcessor::splitLR (nm, pk, sd) ? nm.substring (0, pk.length()).trimEnd() + "  L+R" : nm)
                                                      : (proc.irPath[0].isNotEmpty() ? String ("MISSING FILE") : String ("BUILT-IN ROOM"));
         irBox.repaint();
     }
     void irMenu()
     {
         PopupMenu m;
-        m.addItem (1, "LOAD IR  -  STEREO OR MONO FILE...");
-        m.addItem (2, "LOAD RIGHT IR  -  FOR A LEFT + RIGHT PAIR...", proc.hasIr (0));
+        m.addItem (1, "LOAD IR...  (AN L OR R FILE LOADS ITS PAIR)");
         m.addItem (3, "BUILT-IN ROOM", proc.hasIr (0) || proc.hasIr (1));
         m.addSeparator();
-        m.addItem (4, "REVERB EQ AND IR FILES...");
+        m.addItem (4, "REVERB EQ...");
         m.showMenuAsync (PopupMenu::Options().withTargetComponent (&irBox), [this] (int r) {
-            if (r == 1) chooseIr (0); else if (r == 2) chooseIr (1);
+            if (r == 1) chooseIr (0);
             else if (r == 3) proc.clearIr (-1);
             else if (r == 4) { showSettings (true); settings.openTab (4); }
         });
@@ -1575,13 +1569,12 @@ public:
     void chooseIr (int side)
     {
         const File start = proc.irPath[side].isNotEmpty() ? File (proc.irPath[side]).getParentDirectory() : File::getSpecialLocation (File::userDocumentsDirectory);
-        irChooser = std::make_unique<FileChooser> (side == 0 ? "Load an impulse response (stereo or mono, or the LEFT file of a pair)" : "Load the RIGHT impulse response of the pair",
-                                                   start, "*.wav;*.aif;*.aiff;*.flac;*.ogg");
+        irChooser = std::make_unique<FileChooser> ("Load an impulse response (an L or R file loads its pair)", start, "*.wav;*.aif;*.aiff;*.flac;*.ogg");
         irChooser->launchAsync (FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this, side] (const FileChooser& fc) {
             const File f = fc.getResult();
-            if (f.existsAsFile() && ! proc.loadIr (side, f))
+            if (f.existsAsFile() && ! proc.loadIrFile (f))
                 AlertWindow::showMessageBoxAsync (MessageBoxIconType::WarningIcon, "IMPULSE RESPONSE", "This file could not be read as audio: " + f.getFileName());
-            settings.repaint();
+            refreshIrBox(); settings.repaint();
         });
     }
     void paint (Graphics& g) override { g.fillAll (Look::get().panel); }
@@ -1723,7 +1716,7 @@ private:
         S.push_back ({ "CHORUS  -  FLANGER", fxr[0] }); S.push_back ({ "DELAY", fxr[1] }); S.push_back ({ "REVERB", fxr[2] });
         fxOn[0].setBounds (fxr[0].getRight() - 158, fy + 3, 40, 20); fxType.setBounds (fxr[0].getRight() - 112, fy + 3, 104, 20);
         fxOn[1].setBounds (fxr[1].getRight() - 206, fy + 3, 42, 20); dlSync.setBounds (fxr[1].getRight() - 160, fy + 3, 58, 20); dlPing.setBounds (fxr[1].getRight() - 98, fy + 3, 90, 20);
-        fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20); irBox.setBounds (fxr[2].getRight() - 246, fy + 3, 194, 20);
+        fxOn[2].setBounds (fxr[2].getRight() - 48, fy + 3, 40, 20); irStep[1].setBounds (fxr[2].getRight() - 76, fy + 3, 24, 20); irBox.setBounds (fxr[2].getRight() - 252, fy + 3, 172, 20); irStep[0].setBounds (fxr[2].getRight() - 280, fy + 3, 24, 20);
         auto row = [&] (Rectangle<int> r, std::initializer_list<Knob*> ks) {
             const int n = (int) ks.size(), w = (r.getWidth() - 8) / n; int i = 0;
             for (auto* k : ks) k->setBounds (r.getX() + 4 + i++ * w, r.getY() + head, w, r.getHeight() - head - 4);
@@ -1807,7 +1800,7 @@ private:
     BoxLnF lnf;
     Attach at;
     Word pageKey[3], settingsKey, zoomOut, zoomIn, zoomPct, prevKey, nextKey, keysKey;
-    Box mode, modWave, fxType; IrBox irBox; std::unique_ptr<FileChooser> irChooser; int shownIrSerial = -1;
+    Box mode, modWave, fxType; IrBox irBox; Word irStep[2]; std::unique_ptr<FileChooser> irChooser; int shownIrSerial = -1;
     ProgramDisplay display;
     Knob oRange[3], oTune[3], oPw[3], oLvl[3], noise, cut, emph, contour, ktrk, fEnv[4], aEnv[4], glide, modmix, modspeed, modamt, vel, bend, drift, spread;
     StageKnob vol, master;
